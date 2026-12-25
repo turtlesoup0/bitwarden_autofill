@@ -5,7 +5,7 @@ import Foundation
 actor BitwardenAPI {
     private let baseURL: String
     private let port: Int
-    private let bwPath: String
+    nonisolated let bwPath: String
     private let backend: BitwardenBackend
     private let tokenStore: SessionTokenStore
     private let serveStartTimeout: TimeInterval
@@ -76,7 +76,9 @@ actor BitwardenAPI {
 
             let ready = await waitForServer(timeout: serveStartTimeout)
             if !ready {
-                Log.error("bw serve 가 \(serveStartTimeout)초 안에 준비되지 않음")
+                Log.error(isServing
+                    ? "bw serve 가 \(serveStartTimeout)초 안에 준비되지 않음"
+                    : "bw serve 가 준비되기 전에 종료됨")
                 // 잠금 뒤 새로 시작된 serve 를 건드리지 않도록 확인
                 if epoch == sessionEpoch { await stopServe() }
             }
@@ -213,7 +215,8 @@ actor BitwardenAPI {
         case .success(let token):
             let epoch = sessionEpoch
             if await startServe(sessionToken: token) { return nil }
-            return epoch == sessionEpoch ? .serveFailed : .interrupted
+            guard epoch == sessionEpoch else { return .interrupted }
+            return await getStatus() == .unauthenticated ? .notLoggedIn : .serveFailed
         }
     }
 
@@ -245,20 +248,21 @@ actor BitwardenAPI {
 
         let started = await startServe(sessionToken: token)
         guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
-        // 포트 점유 등 환경 문제일 수 있으므로 토큰은 유지
-        guard started else { return .serveFailed }
 
         let status = await getStatus()
         guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
-        if status == .unlocked { return .unlocked }
+        if started, status == .unlocked { return .unlocked }
+        // 로그아웃된 상태면 bw serve 가 바로 종료됨. 그 밖의 기동 실패는 포트 점유 등 환경 문제일 수 있어 토큰 유지
+        let isLoggedOut = status == .unauthenticated
+        guard started || isLoggedOut else { return .serveFailed }
 
-        // serve 는 떴지만 locked → 토큰이 stale (다른 곳에서 bw lock 등)
-        Log.notice("저장된 세션이 만료되어 폐기")
+        // 로그아웃됐거나, serve 는 떴지만 locked (다른 곳에서 bw lock 등) → 토큰을 더 쓸 수 없음
+        Log.notice(isLoggedOut ? "bw 가 로그아웃된 상태 — 저장된 세션 폐기" : "저장된 세션이 만료되어 폐기")
         sessionToken = nil
         await stopServe()
         guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
         await tokenStore.delete()
-        return .tokenExpired
+        return isLoggedOut ? .notLoggedIn : .tokenExpired
     }
 
     /// serve 종료 → 저장된 토큰 삭제 → bw lock

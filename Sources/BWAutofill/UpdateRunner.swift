@@ -37,22 +37,11 @@ struct UpdateRunner {
             appPath: Bundle.main.bundlePath
         )
 
-        let tempDir = NSTemporaryDirectory()
-        let commandFile = (tempDir as NSString).appendingPathComponent("bw-autofill-update.command")
-
         do {
-            try commandContents.write(toFile: commandFile, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o755],
-                ofItemAtPath: commandFile
-            )
+            try TerminalCommand.open(script: commandContents, name: "bw-autofill-update")
         } catch {
             showAlert("업데이트 파일 생성 실패", "\(error)")
-            return
         }
-
-        // .command 확장자는 macOS에서 Terminal과 연결 — 권한 다이얼로그 없이 열림
-        NSWorkspace.shared.open(URL(fileURLWithPath: commandFile))
     }
 
     /// Terminal 에서 실행할 .command 스크립트 내용

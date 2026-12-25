@@ -35,6 +35,8 @@ enum LoadError: Error, LocalizedError {
 
 /// 잠금 해제 실패 원인
 enum UnlockError: Error, Equatable, LocalizedError {
+    /// bw 가 로그아웃된 상태 (bw login 필요)
+    case notLoggedIn
     /// 마스터 비밀번호 불일치
     case wrongPassword
     /// 서버에 연결할 수 없음
@@ -54,6 +56,8 @@ enum UnlockError: Error, Equatable, LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .notLoggedIn:
+            return "Bitwarden에서 로그아웃된 상태입니다. 다시 로그인하세요."
         case .wrongPassword:
             return "마스터 비밀번호가 올바르지 않습니다."
         case .offline:
@@ -79,6 +83,7 @@ enum UnlockError: Error, Equatable, LocalizedError {
         let lowered = message.lowercased()
         func matches(_ patterns: [String]) -> Bool { patterns.contains { lowered.contains($0) } }
 
+        if matches(["you are not logged in"]) { return .notLoggedIn }
         if matches(["invalid master password", "wrong password"]) { return .wrongPassword }
         if matches([
             "fetch failed", "fetcherror", "failed to fetch", "error sending request",
@@ -97,6 +102,8 @@ enum ResumeResult: Equatable {
     case noToken
     /// serve 는 떴지만 unlocked 가 아님 → 토큰 폐기됨
     case tokenExpired
+    /// bw 가 로그아웃된 상태 → 토큰 폐기됨
+    case notLoggedIn
     /// serve 기동 실패 (환경 문제) → 토큰 유지
     case serveFailed
 }

@@ -158,16 +158,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showLoginGuide() {
         let alert = NSAlert()
         alert.messageText = "Bitwarden 로그인 필요"
-        alert.informativeText = "터미널에서 아래 명령어를 실행하세요:\n\nbw login\n\n로그인 완료 후 Cmd+\\ 를 누르면 자동으로 연결됩니다."
+        alert.informativeText = "Bitwarden CLI가 로그아웃된 상태입니다. 터미널에서 이메일, 마스터 비밀번호, 2단계 인증을 입력해 로그인하세요.\n\n로그인한 뒤 ⌘\\ 를 누르면 됩니다."
         alert.alertStyle = .informational
-        alert.addButton(withTitle: "확인")
-        alert.addButton(withTitle: "터미널 열기")
+        alert.addButton(withTitle: "터미널에서 로그인")
+        alert.addButton(withTitle: "취소")
 
         bringToFront()
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn {
-            // 터미널 열기
-            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+        guard alert.runModal() == .alertFirstButtonReturn, let api = bwAPI else { return }
+        do {
+            try TerminalCommand.open(script: TerminalCommand.loginScript(bwPath: api.bwPath), name: "bw-autofill-login")
+        } catch {
+            showAlert(title: "터미널을 열 수 없음", message: error.localizedDescription)
         }
     }
 
@@ -197,6 +198,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let error {
             // 화면 잠금 등으로 취소된 것이므로 돌아왔을 때 오류 창을 남기지 않음
             if error == .interrupted { return }
+            if error == .notLoggedIn {
+                showLoginGuide()
+                return
+            }
             showAlert(title: "잠금 해제 실패", message: error.errorDescription ?? "알 수 없는 오류")
             // 오타는 바로 다시 입력할 수 있게 함
             if error == .wrongPassword { await unlockVaultAndShowPanel() }
@@ -275,6 +280,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     message: UnlockError.serveFailed.errorDescription ?? ""
                 )
                 await self.updateStatus()
+                return
+            case .notLoggedIn:
+                await self.updateStatus()
+                self.showLoginGuide()
                 return
             case .noToken, .tokenExpired:
                 break

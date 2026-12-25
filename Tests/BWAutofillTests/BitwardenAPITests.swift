@@ -593,6 +593,49 @@ struct ResumeSessionTests {
     }
 }
 
+// MARK: - 로그아웃 상태
+
+/// 버그: bw 가 로그아웃되면 bw serve 가 바로 종료되는데, 이를 포트 문제로 안내함
+@Suite("bw 가 로그아웃된 상태")
+struct LoggedOutTests {
+    private func loggedOutBackend() -> FakeBackend {
+        let backend = FakeBackend()
+        backend.launchedServeDiesImmediately = true
+        backend.cliResults["status"] = Fixture.cliStatus("unauthenticated")
+        return backend
+    }
+
+    @Test("세션 복원: notLoggedIn 을 반환하고 쓸 수 없는 토큰은 폐기")
+    func resume() async {
+        let store = FakeTokenStore()
+        store.token = "old"
+        let api = makeAPI(backend: loggedOutBackend(), store: store)
+
+        #expect(await api.resumeSession() == .notLoggedIn)
+        #expect(store.token == nil)
+    }
+
+    @Test("로그인된 상태에서 serve 만 실패하면 기존처럼 serveFailed, 토큰 유지")
+    func serveFailureWhileLoggedIn() async {
+        let backend = loggedOutBackend()
+        backend.cliResults["status"] = Fixture.cliStatus("locked")
+        let store = FakeTokenStore()
+        store.token = "tok"
+        let api = makeAPI(backend: backend, store: store)
+
+        #expect(await api.resumeSession() == .serveFailed)
+        #expect(store.token == "tok")
+    }
+
+    @Test("잠금 해제: bw 의 영어 원문 대신 notLoggedIn")
+    func unlock() async {
+        let backend = loggedOutBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "", stderr: "You are not logged in.\n", exitCode: 1)
+
+        #expect(await makeAPI(backend: backend).unlockAndServe(password: "master") == .notLoggedIn)
+    }
+}
+
 // MARK: - 키체인 대기
 
 @Suite("키체인 확인 창 대기")

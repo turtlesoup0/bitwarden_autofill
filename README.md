@@ -53,7 +53,7 @@ Uses Swift Testing, so Xcode is not required. On a Command Line Tools-only setup
 
 ### First-time setup
 
-1. **Log in from the terminal** (login runs in the CLI to avoid 2FA/interactive-prompt issues)
+1. **Log in from the terminal** (login runs in the CLI to avoid 2FA/interactive-prompt issues). When logged out, `Cmd+\` also offers a button that opens this in Terminal
    ```bash
    bw login
    ```

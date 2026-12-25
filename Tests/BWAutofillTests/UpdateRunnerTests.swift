@@ -33,6 +33,30 @@ struct UpdateRunnerTests {
         #expect(output == "\(script)\n\(repo)\n\(app)\n")
     }
 
+    @Test("로그인 스크립트: 세션 키는 화면에 남기지 않고, 성공 여부를 안내", arguments: [
+        (0, "로그인되었습니다"), (1, "로그인하지 못했습니다"),
+    ])
+    func loginScript(exitCode: Int, expected: String) throws {
+        let fake = FileManager.default.temporaryDirectory.appendingPathComponent("fake bw \(UUID().uuidString)")
+        try "#!/bin/bash\necho SESSIONKEY\necho \"args:$*\" >&2\nexit \(exitCode)\n".write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        defer { try? FileManager.default.removeItem(at: fake) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", TerminalCommand.loginScript(bwPath: fake.path)]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+
+        #expect(output.contains("args:login --raw"))
+        #expect(output.contains(expected))
+        #expect(!output.contains("SESSIONKEY"))
+    }
+
     @Test("실패 시 창이 닫히지 않도록 키 입력 대기")
     func commandScriptWaitsOnFailure() {
         let contents = UpdateRunner.makeCommandScript(scriptPath: "/s", repoPath: "/r", appPath: "/a")
