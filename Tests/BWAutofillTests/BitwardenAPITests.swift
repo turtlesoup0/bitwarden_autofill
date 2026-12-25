@@ -30,6 +30,11 @@ final class FakeBackend: BitwardenBackend {
     /// launchServe 직후 실행할 훅 (경쟁 상황 재현용)
     var onLaunch: (() -> Void)?
 
+    /// POST 성공 여부 (false = 오프라인 등으로 동기화 실패)
+    var postSucceeds = true
+    /// POST 응답 전에 실행할 훅
+    var onPost: (() async -> Void)?
+
     private(set) var cliCalls: [(arguments: [String], environment: [String: String])] = []
     private(set) var launches: [(arguments: [String], environment: [String: String], serve: FakeServe)] = []
     private(set) var postPaths: [String] = []
@@ -63,7 +68,8 @@ final class FakeBackend: BitwardenBackend {
 
     func httpPost(_ url: URL) async -> Data? {
         postPaths.append(url.path)
-        return Data()
+        await onPost?()
+        return postSucceeds ? Data() : nil
     }
 }
 
@@ -118,6 +124,52 @@ private func makeAPI(
     BitwardenAPI(port: 18087, backend: backend, tokenStore: store, serveStartTimeout: 0.5)
 }
 
+// MARK: - CLI 실행
+
+@Suite("CLI 실행")
+struct SystemBackendTests {
+    private let env = ["PATH": "/usr/bin:/bin"]
+
+    // 버그: bw 가 응답하지 않으면 영원히 대기 → 잠금 해제 흐름이 끝나지 않아 단축키도 무시됨
+    @Test("제한 시간을 넘긴 프로세스는 종료하고 timedOut 반환", .timeLimit(.minutes(1)))
+    func timesOut() async {
+        let started = Date()
+        let result = await SystemBitwardenBackend(cliTimeout: 0.3)
+            .runCLI(executable: "/bin/sleep", arguments: ["20"], environment: env)
+
+        #expect(result.timedOut)
+        #expect(Date().timeIntervalSince(started) < 10)
+    }
+
+    @Test("SIGTERM 을 무시하는 프로세스도 종료", .timeLimit(.minutes(1)))
+    func killsStubbornProcess() async {
+        let started = Date()
+        let result = await SystemBitwardenBackend(cliTimeout: 0.3)
+            .runCLI(executable: "/bin/sh", arguments: ["-c", "trap '' TERM; while :; do :; done"], environment: env)
+
+        #expect(result.timedOut)
+        #expect(Date().timeIntervalSince(started) < 10)
+    }
+
+    @Test("파이프 버퍼(64KB)보다 큰 출력도 끝까지 읽음", .timeLimit(.minutes(1)))
+    func largeOutput() async {
+        let result = await SystemBitwardenBackend(cliTimeout: 10)
+            .runCLI(executable: "/usr/bin/head", arguments: ["-c", "300000", "/dev/zero"], environment: env)
+
+        #expect(result.exitCode == 0)
+        #expect(!result.timedOut)
+        #expect(result.stdout?.utf8.count == 300_000)
+    }
+
+    @Test("실행 파일이 없으면 exitCode -1")
+    func missingExecutable() async {
+        let result = await SystemBitwardenBackend()
+            .runCLI(executable: "/nonexistent/bw", arguments: [], environment: env)
+        #expect(result.exitCode == -1)
+        #expect(result.stdout == nil)
+    }
+}
+
 // MARK: - 상태 조회
 
 @Suite("상태 조회")
@@ -136,10 +188,22 @@ struct StatusTests {
         #expect(backend.cliCalls.map(\.arguments) == [["status"]])
     }
 
-    @Test("CLI 실행 실패 시 unauthenticated")
+    // 버그: 상태 조회 실패를 "로그인 필요"로 표시해, 로그인된 사용자에게 bw login 을 안내함
+    @Test("CLI 실행 실패는 로그인 필요가 아니라 unknown")
     func statusViaCLIFailure() async {
         let api = makeAPI()
-        #expect(await api.getStatus() == .unauthenticated)
+        #expect(await api.getStatus() == .unknown)
+    }
+
+    @Test("serve 가 /status 에 응답하지 않으면 unknown")
+    func statusViaServeFailure() async {
+        let backend = FakeBackend()
+        backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
+        let api = makeAPI(backend: backend)
+        #expect(await api.startServe(sessionToken: "tok"))
+
+        backend.getResponses["/status"] = nil
+        #expect(await api.getStatus() == .unknown)
     }
 
     @Test("serve 실행 중이면 /status 응답을 파싱하고 CLI는 호출하지 않음")
@@ -195,8 +259,42 @@ struct UnlockTests {
 
         let result = await api.unlock(password: "wrong")
 
-        #expect(result == .failure(.cliFailed(exitCode: 1, message: "Invalid master password.")))
+        #expect(result == .failure(.wrongPassword))
         #expect(store.token == nil)
+    }
+
+    // 버그: 오프라인에서 bw 의 영어 원문이 그대로 표시됨
+    @Test("네트워크 오류는 offline 으로 구분", arguments: [
+        "FetchError: request to https://api.bitwarden.com/sync failed, reason: getaddrinfo ENOTFOUND api.bitwarden.com",
+        "TypeError: fetch failed",
+        "connect ECONNREFUSED 127.0.0.1:443",
+        "error sending request for url (https://api.bitwarden.com/)",
+    ])
+    func unlockOffline(stderr: String) async {
+        let backend = FakeBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "", stderr: stderr, exitCode: 1)
+        let api = makeAPI(backend: backend)
+
+        #expect(await api.unlock(password: "master") == .failure(.offline))
+    }
+
+    @Test("시간 초과는 timedOut")
+    func unlockTimedOut() async {
+        let backend = FakeBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "", stderr: "", exitCode: 15, timedOut: true)
+        let api = makeAPI(backend: backend)
+
+        #expect(await api.unlock(password: "master") == .failure(.timedOut))
+    }
+
+    @Test("분류할 수 없는 오류는 bw 원문을 유지")
+    func unlockUnknownErrorKeepsMessage() async {
+        let backend = FakeBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "", stderr: "Something new\n", exitCode: 1)
+        let api = makeAPI(backend: backend)
+
+        #expect(await api.unlock(password: "master")
+            == .failure(.cliFailed(exitCode: 1, message: "Something new")))
     }
 
     @Test("bw 실행 자체가 불가하면 launchFailed")
@@ -252,8 +350,7 @@ struct UnlockTests {
         backend.cliResults["unlock"] = CLIResult(stdout: "", stderr: "Invalid master password.", exitCode: 1)
         let api = makeAPI(backend: backend)
 
-        #expect(await api.unlockAndServe(password: "wrong")
-            == .cliFailed(exitCode: 1, message: "Invalid master password."))
+        #expect(await api.unlockAndServe(password: "wrong") == .wrongPassword)
         #expect(backend.launches.isEmpty)
     }
 
@@ -525,12 +622,34 @@ struct ListItemsTests {
         }
     }
 
-    @Test("invalidateCache 는 serve 에 /sync 요청")
-    func invalidateCacheSyncs() async {
-        let (api, backend) = await servingAPI(items: [])
+    @Test("sync 성공 시 /sync 요청 후 목록을 새로 읽음")
+    func syncReloads() async throws {
+        let (api, backend) = await servingAPI(items: [Fixture.login("1", name: "Old")])
+        _ = try await api.listItems(search: nil)
+        backend.getResponses["/list/object/items"] = Fixture.items([Fixture.login("1", name: "New")])
 
-        await api.invalidateCache()
+        #expect(await api.sync())
 
         #expect(backend.postPaths == ["/sync"])
+        #expect(try await api.listItems(search: nil).map(\.name) == ["New"])
+    }
+
+    // 버그: 동기화 실패를 무시하고 캐시부터 지움
+    @Test("sync 실패 시 false 를 반환하고 기존 목록을 유지")
+    func syncFailureKeepsCache() async throws {
+        let (api, backend) = await servingAPI(items: [Fixture.login("1", name: "Old")])
+        _ = try await api.listItems(search: nil)
+        backend.postSucceeds = false
+        backend.getResponses["/list/object/items"] = nil
+
+        #expect(await !api.sync())
+        #expect(try await api.listItems(search: nil).map(\.name) == ["Old"])
+    }
+
+    @Test("serve 미실행이면 sync 는 요청 없이 false")
+    func syncNotServing() async {
+        let backend = FakeBackend()
+        #expect(await !makeAPI(backend: backend).sync())
+        #expect(backend.postPaths.isEmpty)
     }
 }

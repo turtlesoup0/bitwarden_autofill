@@ -1,8 +1,9 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var hotkeyManager: HotkeyManager?
     private var bwAPI: BitwardenAPI?
@@ -83,6 +84,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let launchItem = NSMenuItem(title: "로그인 시 자동 시작", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        launchItem.target = self
+        launchItem.tag = 102
+        menu.addItem(launchItem)
+
         let updateItem = NSMenuItem(title: "업데이트 실행…", action: #selector(runUpdateMenu), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -93,6 +99,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
+        menu.delegate = self
         statusItem?.menu = menu
 
         Task { await updateStatus() }
@@ -122,10 +129,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatus() async {
         guard let api = bwAPI else { return }
-        let status = await api.getStatus()
-        if let item = statusItem?.menu?.item(withTag: 100) {
-            item.title = "상태: \(status.displayText)"
-        }
+        setStatusText(await api.getStatus().displayText)
+    }
+
+    private func setStatusText(_ text: String) {
+        statusItem?.menu?.item(withTag: 100)?.title = "상태: \(text)"
     }
 
     // MARK: - 로그인 (터미널 안내)
@@ -169,10 +177,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             secure: true
         ), !password.isEmpty else { return }
 
+        setStatusText("잠금 해제 중...")
         let error = await api.unlockAndServe(password: password)
         await updateStatus()
         if let error {
             showAlert(title: "잠금 해제 실패", message: error.errorDescription ?? "알 수 없는 오류")
+            // 오타는 바로 다시 입력할 수 있게 함
+            if error == .wrongPassword { await unlockVaultAndShowPanel() }
             return
         }
         showSearchPanel()
@@ -233,6 +244,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.showLoginGuide()
             case .locked, .unlocked:
                 await self.unlockVaultAndShowPanel()
+            case .unknown:
+                self.showAlert(
+                    title: "Bitwarden 상태 확인 실패",
+                    message: "bw CLI가 응답하지 않았습니다. 잠시 후 다시 시도하세요. 반복되면 터미널에서 bw status가 동작하는지 확인하세요."
+                )
             }
         }
     }
@@ -288,6 +304,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate()
         } else {
             NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    // MARK: - 자동 시작
+
+    /// 시스템 설정에서 바꿨을 수도 있으므로 메뉴를 열 때마다 실제 상태를 표시
+    func menuWillOpen(_ menu: NSMenu) {
+        let state: NSControl.StateValue
+        switch SMAppService.mainApp.status {
+        case .enabled: state = .on
+        case .requiresApproval: state = .mixed
+        default: state = .off
+        }
+        menu.item(withTag: 102)?.state = state
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled:
+                try service.unregister()
+            case .requiresApproval:
+                SMAppService.openSystemSettingsLoginItems()
+            default:
+                try service.register()
+                if service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            }
+        } catch {
+            showAlert(title: "자동 시작 설정 실패", message: error.localizedDescription)
         }
     }
 

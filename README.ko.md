@@ -64,15 +64,19 @@ Swift Testing을 사용하므로 Xcode가 없어도 됩니다. Command Line Tool
 ### 평상시 사용
 
 1. 로그인이 필요한 앱/브라우저에서 `Cmd+\` 입력
-2. 검색 패널에서 항목 선택 (Enter로 펼치기)
-3. ID 또는 Password 클릭 → 클립보드 복사 → 붙여넣기
+2. 항목을 고르고 `⌥Enter` → ID가 복사되고 패널이 닫힘 → 붙여넣기
+3. 다시 `Cmd+\` → 방금 쓴 항목이 선택되어 있음 → `Enter` → 비밀번호 복사 → 붙여넣기
+
+같은 앱에서 2분 안에 다시 열 때만 직전 항목을 선택합니다. 항목을 펼쳐 마우스로 복사할 수도 있으며, 이때는 패널이 닫히지 않습니다.
 
 ### 검색 패널 단축키
 
 | 키 | 동작 |
 |----|------|
 | ↑ ↓ | 항목 이동 |
-| Enter | 항목 펼치기/접기 |
+| Enter | 비밀번호 복사 후 닫기 |
+| ⌥Enter | ID 복사 후 닫기 |
+| → / ← | 항목 펼치기 / 접기 (→는 커서가 검색어 끝에 있을 때) |
 | Cmd+R | 새로고침 (Bitwarden 동기화) |
 | ESC | 닫기 |
 
@@ -103,6 +107,18 @@ Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩�
 - **응답 해석 실패**: JSON 파싱 오류
 
 모든 오류는 `⌘R`로 재시도 가능합니다.
+
+잠금 해제에 실패하면 비밀번호 불일치, 서버 연결 실패, 시간 초과(30초)를 구분해 안내합니다.
+
+### 오프라인 사용
+
+패널은 가지고 있는 목록을 먼저 표시하고 동기화는 뒤에서 진행합니다. 동기화에 실패하면 하단에 **동기화 실패 — 이전 데이터를 표시합니다**가 나타나며, 목록은 그대로 쓸 수 있습니다.
+
+단, 계정에 따라 `bw unlock`이 비밀번호 확인 뒤 서버 동기화를 요구할 수 있습니다. 이 경우 오프라인에서는 비밀번호가 맞아도 잠금 해제가 되지 않습니다.
+
+### 로그인 시 자동 시작
+
+메뉴바 → **로그인 시 자동 시작**으로 켜고 끕니다. 메뉴에 `-` 표시가 있으면 시스템 설정 → 일반 → 로그인 항목에서 허용해야 합니다.
 
 ### 핫키 등록 실패
 
@@ -161,7 +177,7 @@ BitwardenAPI SearchPanel AppContext
 
 - `BitwardenAPI`는 `actor` — 내부 상태(`serveProcess`, `cachedItems`, `sessionToken`) 직렬화
 - 모든 HTTP 호출은 `URLSession.data(for:)` async API 사용 (actor 스레드 블로킹 없음)
-- CLI 프로세스는 `Process.terminationHandler` + `withCheckedContinuation`으로 대기
+- CLI 프로세스는 `DispatchGroup` + `withCheckedContinuation`으로 대기하고 30초가 지나면 종료
 - 앱 종료는 `applicationShouldTerminate` + `.terminateLater` 패턴 (UI 프리즈 방지)
 
 ## 프로젝트 구조
@@ -178,8 +194,12 @@ bitwarden_autofill/
     ├── AppDelegate.swift      # 메뉴바 + 이벤트 오케스트레이션
     ├── HotkeyManager.swift    # Cmd+\ 글로벌 단축키 (Carbon)
     ├── BitwardenAPI.swift     # bw serve REST API 클라이언트 (actor)
+    ├── BitwardenBackend.swift # bw 프로세스 실행 · HTTP 호출 (테스트에서 대체)
+    ├── BitwardenModels.swift  # 항목 모델 · 상태 · 오류
     ├── AppContextDetector.swift # 현재 활성 앱 감지
-    ├── SearchPanel.swift      # Floating 검색 UI (NSPanel + SwiftUI)
+    ├── SearchPanel.swift      # Floating 패널 + 컨트롤러 (NSPanel)
+    ├── SearchViewModel.swift  # 검색 · 선택 · 복사 · 동기화 로직
+    ├── SearchView.swift       # 검색 화면 (SwiftUI)
     ├── UpdateRunner.swift     # 앱 내 업데이트 (Terminal에서 scripts/update.sh 실행)
     └── SecurityManager.swift  # Keychain + 클립보드 보안
 ```

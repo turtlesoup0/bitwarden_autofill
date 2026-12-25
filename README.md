@@ -64,15 +64,19 @@ Uses Swift Testing, so Xcode is not required. On a Command Line Tools-only setup
 ### Day-to-day
 
 1. In any app or browser that needs a login, press `Cmd+\`.
-2. Pick an entry from the search panel (Enter to expand).
-3. Click ID or Password → copied to the clipboard → paste.
+2. Pick an entry and press `⌥Enter` → the ID is copied and the panel closes → paste.
+3. Press `Cmd+\` again → the entry you just used is selected → `Enter` → password copied → paste.
+
+The last entry is preselected only when you reopen the panel from the same app within 2 minutes. You can also expand an entry and copy with the mouse; the panel then stays open.
 
 ### Search panel shortcuts
 
 | Key | Action |
 |-----|--------|
 | ↑ ↓ | Move selection |
-| Enter | Expand / collapse entry |
+| Enter | Copy password and close |
+| ⌥Enter | Copy ID and close |
+| → / ← | Expand / collapse entry (→ when the cursor is at the end of the query) |
 | Cmd+R | Refresh (Bitwarden sync) |
 | ESC | Close panel |
 
@@ -103,6 +107,18 @@ The search panel distinguishes connection and parsing failures:
 - **Failed to parse response**: JSON parsing error
 
 All errors can be retried with `⌘R`.
+
+When unlocking fails, the app distinguishes a wrong password, an unreachable server and a timeout (30 seconds).
+
+### Offline use
+
+The panel shows the entries it already has and syncs in the background. If the sync fails, the footer says so and the list stays usable.
+
+For some accounts `bw unlock` needs a server sync after checking the password. In that case unlocking fails offline even with the correct password.
+
+### Launch at login
+
+Toggle it from the menu bar → **로그인 시 자동 시작**. A `-` mark means it still has to be allowed under System Settings → General → Login Items.
 
 ### Hotkey registration failure
 
@@ -161,7 +177,7 @@ BitwardenAPI SearchPanel AppContext
 
 - `BitwardenAPI` is a Swift `actor` — internal state (`serveProcess`, `cachedItems`, `sessionToken`) is serialized.
 - All HTTP calls use the async `URLSession.data(for:)` API (no actor-thread blocking).
-- Subprocess waits use `Process.terminationHandler` + `withCheckedContinuation`.
+- Subprocess waits use `DispatchGroup` + `withCheckedContinuation`, and a process is killed after 30 seconds.
 - App quit uses `applicationShouldTerminate` + `.terminateLater` to avoid UI freezes.
 
 ## Project layout
@@ -178,8 +194,12 @@ bitwarden_autofill/
     ├── AppDelegate.swift      # Menu bar + event orchestration
     ├── HotkeyManager.swift    # Global Cmd+\ hotkey (Carbon)
     ├── BitwardenAPI.swift     # bw serve REST client (actor)
+    ├── BitwardenBackend.swift # bw processes and HTTP (replaced in tests)
+    ├── BitwardenModels.swift  # Entry model, status, errors
     ├── AppContextDetector.swift # Frontmost-app detection
-    ├── SearchPanel.swift      # Floating search UI (NSPanel + SwiftUI)
+    ├── SearchPanel.swift      # Floating panel + controller (NSPanel)
+    ├── SearchViewModel.swift  # Search, selection, copy and sync logic
+    ├── SearchView.swift       # Search UI (SwiftUI)
     ├── UpdateRunner.swift     # In-app update (runs scripts/update.sh in Terminal)
     └── SecurityManager.swift  # Keychain + clipboard security
 ```

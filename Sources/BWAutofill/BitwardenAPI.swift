@@ -1,246 +1,5 @@
 import Foundation
 
-/// Bitwarden Vault 상태
-enum VaultStatus {
-    case unauthenticated
-    case locked
-    case unlocked
-
-    var displayText: String {
-        switch self {
-        case .unauthenticated: return "로그인 필요"
-        case .locked: return "잠금됨"
-        case .unlocked: return "잠금 해제됨"
-        }
-    }
-}
-
-/// Vault 항목 로드 실패 원인
-enum LoadError: Error, LocalizedError {
-    case notServing
-    case httpFailure
-    case parseFailure
-
-    var errorDescription: String? {
-        switch self {
-        case .notServing: return "Vault 연결 안 됨 — 잠금 해제 필요"
-        case .httpFailure: return "bw serve 응답 없음"
-        case .parseFailure: return "응답 해석 실패"
-        }
-    }
-}
-
-/// 잠금 해제 실패 원인
-enum UnlockError: Error, Equatable, LocalizedError {
-    /// bw unlock 비정상 종료 (message: bw stderr)
-    case cliFailed(exitCode: Int32, message: String)
-    /// bw 실행 파일을 실행할 수 없음
-    case launchFailed
-    /// exit 0 이지만 세션 토큰이 비어 있음
-    case emptyToken
-    /// 잠금 해제는 됐지만 bw serve 기동 실패
-    case serveFailed
-
-    var errorDescription: String? {
-        switch self {
-        case .cliFailed(let exitCode, let message):
-            return message.isEmpty ? "bw unlock 실패 (종료 코드 \(exitCode))" : message
-        case .launchFailed:
-            return "bw CLI를 실행할 수 없습니다. bitwarden-cli 설치(brew install bitwarden-cli)를 확인하세요."
-        case .emptyToken:
-            return "bw unlock이 세션 토큰을 반환하지 않았습니다."
-        case .serveFailed:
-            return "잠금 해제는 됐지만 bw serve를 시작하지 못했습니다. 포트 8087을 다른 프로세스가 사용 중인지 확인하세요."
-        }
-    }
-}
-
-/// 저장된 토큰으로 세션 복원 결과
-enum ResumeResult: Equatable {
-    /// serve 실행 중 + unlocked
-    case unlocked
-    /// 저장된 토큰 없음
-    case noToken
-    /// serve 는 떴지만 unlocked 가 아님 → 토큰 폐기됨
-    case tokenExpired
-    /// serve 기동 실패 (환경 문제) → 토큰 유지
-    case serveFailed
-}
-
-/// Vault 항목 모델
-struct VaultItem: Codable, Identifiable {
-    let id: String
-    let type: Int?
-    let name: String
-    let login: LoginInfo?
-
-    var isLogin: Bool { type == 1 }
-    var username: String? { login?.username }
-    var password: String? { login?.password }
-    var uri: String? { login?.uris?.first?.uri }
-
-    struct LoginInfo: Codable {
-        let username: String?
-        let password: String?
-        let uris: [URIInfo]?
-    }
-
-    struct URIInfo: Codable {
-        let uri: String?
-    }
-}
-
-// MARK: - 외부 의존 경계 (테스트에서 가짜로 대체)
-
-/// CLI 실행 결과
-struct CLIResult {
-    let stdout: String?
-    let stderr: String?
-    let exitCode: Int32
-}
-
-/// 실행 중인 bw serve 프로세스 핸들
-protocol ServeHandle: AnyObject {
-    var isRunning: Bool { get }
-    func terminate()
-}
-
-extension Process: ServeHandle {}
-
-/// bw CLI 실행 · bw serve 기동 · HTTP 호출
-protocol BitwardenBackend {
-    func runCLI(executable: String, arguments: [String], environment: [String: String]) async -> CLIResult
-    func launchServe(executable: String, arguments: [String], environment: [String: String]) throws -> ServeHandle
-    /// 포트를 점유한 고아 bw serve(이전 실행이 강제 종료되며 남긴 것) 종료. 하나라도 종료했으면 true
-    func terminateOrphanServe(port: Int) async -> Bool
-    func httpGet(_ url: URL) async -> Data?
-    func httpPost(_ url: URL) async -> Data?
-}
-
-/// 세션 토큰 영속 저장소
-protocol SessionTokenStore {
-    @discardableResult func save(_ token: String) -> Bool
-    func load() -> String?
-    @discardableResult func delete() -> Bool
-}
-
-/// Keychain 기반 토큰 저장소 (SecurityManager 위임)
-struct KeychainSessionTokenStore: SessionTokenStore {
-    func save(_ token: String) -> Bool { SecurityManager.saveSessionToken(token) }
-    func load() -> String? { SecurityManager.loadSessionToken() }
-    func delete() -> Bool { SecurityManager.deleteSessionToken() }
-}
-
-/// 실제 Process / URLSession 기반 백엔드
-struct SystemBitwardenBackend: BitwardenBackend {
-    /// HTTP 세션 (캐시/쿠키 없는 ephemeral 사용)
-    private let urlSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        return URLSession(configuration: config)
-    }()
-
-    func launchServe(executable: String, arguments: [String], environment: [String: String]) throws -> ServeHandle {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.environment = environment
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        return process
-    }
-
-    func terminateOrphanServe(port: Int) async -> Bool {
-        let env = ["PATH": "/usr/sbin:/usr/bin:/bin"]
-        let lsof = await runCLI(
-            executable: "/usr/sbin/lsof",
-            arguments: ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"],
-            environment: env
-        )
-        let pids = (lsof.stdout ?? "")
-            .split(whereSeparator: \.isNewline)
-            .compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
-
-        var terminated = false
-        for pid in pids {
-            let ps = await runCLI(executable: "/bin/ps", arguments: ["-o", "command=", "-p", String(pid)], environment: env)
-            let command = ps.stdout ?? ""
-            // 우리가 띄우는 형태의 bw serve 만 종료 — 다른 프로세스는 건드리지 않음
-            guard command.contains("bw serve"), command.contains("--port \(port)") else { continue }
-            if kill(pid, SIGTERM) == 0 {
-                #if DEBUG
-                print("[BitwardenAPI] 고아 bw serve 종료 (pid: \(pid))")
-                #endif
-                terminated = true
-            }
-        }
-        return terminated
-    }
-
-    func runCLI(executable: String, arguments: [String], environment: [String: String]) async -> CLIResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.environment = environment
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        return await withCheckedContinuation { continuation in
-            process.terminationHandler = { proc in
-                let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                continuation.resume(returning: CLIResult(
-                    stdout: String(data: stdoutData, encoding: .utf8),
-                    stderr: String(data: stderrData, encoding: .utf8),
-                    exitCode: proc.terminationStatus
-                ))
-            }
-            do {
-                try process.run()
-            } catch {
-                #if DEBUG
-                print("[BitwardenAPI] CLI 실행 오류: \(error)")
-                #endif
-                process.terminationHandler = nil
-                continuation.resume(returning: CLIResult(stdout: nil, stderr: nil, exitCode: -1))
-            }
-        }
-    }
-
-    func httpGet(_ url: URL) async -> Data? {
-        do {
-            let (data, response) = try await urlSession.data(from: url)
-            return Self.okBody(data, response)
-        } catch {
-            return nil
-        }
-    }
-
-    func httpPost(_ url: URL) async -> Data? {
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        do {
-            let (data, response) = try await urlSession.data(for: request)
-            return Self.okBody(data, response)
-        } catch {
-            return nil
-        }
-    }
-
-    private static func okBody(_ data: Data, _ response: URLResponse) -> Data? {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            return nil
-        }
-        return data
-    }
-}
-
-// MARK: - BitwardenAPI
-
 /// bw serve REST API 클라이언트
 /// localhost:8087 에서 동작하는 bw serve 프로세스와 통신
 actor BitwardenAPI {
@@ -381,36 +140,31 @@ actor BitwardenAPI {
             return await getStatusViaCLI()
         }
 
-        guard let data = await httpGet(path: "/status") else {
-            return .unauthenticated
+        guard let data = await httpGet(path: "/status"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["success"] as? Bool == true,
+              let dataObj = json["data"] as? [String: Any],
+              let template = dataObj["template"] as? [String: Any] else {
+            return .unknown
         }
-
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let success = json["success"] as? Bool, success,
-           let dataObj = json["data"] as? [String: Any],
-           let template = dataObj["template"] as? [String: Any],
-           let status = template["status"] as? String {
-            return parseStatus(status)
-        }
-        return .unauthenticated
+        return parseStatus(template["status"] as? String)
     }
 
     private func getStatusViaCLI() async -> VaultStatus {
-        let (output, _, _) = await runCLI(["status"])
-        guard let output = output else { return .unauthenticated }
-        if let data = output.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let status = json["status"] as? String {
-            return parseStatus(status)
+        let result = await runCLI(["status"])
+        guard let data = result.stdout?.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .unknown
         }
-        return .unauthenticated
+        return parseStatus(json["status"] as? String)
     }
 
-    private func parseStatus(_ status: String) -> VaultStatus {
+    private func parseStatus(_ status: String?) -> VaultStatus {
         switch status {
         case "unlocked": return .unlocked
         case "locked": return .locked
-        default: return .unauthenticated
+        case "unauthenticated": return .unauthenticated
+        default: return .unknown
         }
     }
 
@@ -418,16 +172,16 @@ actor BitwardenAPI {
 
     /// bw unlock (비밀번호는 BW_PASSWORD 환경변수로 전달) → 세션 토큰 반환
     func unlock(password: String) async -> Result<String, UnlockError> {
-        let (stdout, stderr, exitCode) = await runCLI(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"], passwordEnv: password)
-        if exitCode == -1 && stdout == nil {
+        let result = await runCLI(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"], passwordEnv: password)
+        if result.timedOut { return .failure(.timedOut) }
+        if result.exitCode == -1 && result.stdout == nil {
             return .failure(.launchFailed)
         }
-        guard exitCode == 0 else {
-            let message = (stderr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failure(.cliFailed(exitCode: exitCode, message: message))
+        guard result.exitCode == 0 else {
+            return .failure(.classify(exitCode: result.exitCode, stderr: result.stderr ?? ""))
         }
 
-        let token = (stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = (result.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return .failure(.emptyToken) }
 
         sessionToken = token
@@ -532,6 +286,8 @@ actor BitwardenAPI {
             #endif
             throw LoadError.httpFailure
         }
+        // 응답을 기다리는 동안 잠갔다면 목록을 다시 캐시에 남기지 않음
+        guard isServing else { throw LoadError.notServing }
 
         do {
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -559,15 +315,12 @@ actor BitwardenAPI {
         }
     }
 
-    /// 캐시 무효화 + Bitwarden 클라우드 동기화
-    func invalidateCache() async {
+    /// Bitwarden 클라우드 동기화. 성공했을 때만 캐시를 비워, 오프라인에서도 기존 목록을 계속 쓸 수 있음
+    func sync() async -> Bool {
+        guard isServing, await httpPost(path: "/sync") != nil else { return false }
         cachedItems = nil
         cacheTimestamp = nil
-
-        // bw serve에 클라우드 동기화 요청
-        if isServing {
-            _ = await httpPost(path: "/sync")
-        }
+        return true
     }
 
     // MARK: - HTTP 클라이언트 (비동기)
@@ -585,7 +338,7 @@ actor BitwardenAPI {
     // MARK: - CLI 직접 호출 (login/unlock 전용)
 
     /// CLI 실행 (비밀번호는 BW_PASSWORD 환경변수로 전달 — ps 명령어에 노출되지 않음)
-    private func runCLI(_ args: [String], passwordEnv: String? = nil) async -> (stdout: String?, stderr: String?, exitCode: Int32) {
+    private func runCLI(_ args: [String], passwordEnv: String? = nil) async -> CLIResult {
         // 최소한의 환경변수만 전달
         var env: [String: String] = [
             "NO_COLOR": "1",
@@ -600,7 +353,6 @@ actor BitwardenAPI {
             env["BW_PASSWORD"] = password
         }
 
-        let result = await backend.runCLI(executable: bwPath, arguments: args, environment: env)
-        return (result.stdout, result.stderr, result.exitCode)
+        return await backend.runCLI(executable: bwPath, arguments: args, environment: env)
     }
 }
