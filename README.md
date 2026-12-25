@@ -67,7 +67,7 @@ Uses Swift Testing, so Xcode is not required. On a Command Line Tools-only setup
 2. Pick an entry and press `⌥Enter` → the ID is copied and the panel closes → paste.
 3. Press `Cmd+\` again → the entry you just used is selected → `Enter` → password copied → paste.
 
-The last entry is preselected only when you reopen the panel from the same app within 2 minutes. You can also expand an entry and copy with the mouse; the panel then stays open.
+The last entry is preselected only when you reopen the panel from the same app (and, in a browser, the same site) within 2 minutes. You can also expand an entry and copy with the mouse; the panel then stays open.
 
 ### Search panel shortcuts
 
@@ -76,6 +76,7 @@ The last entry is preselected only when you reopen the panel from the same app w
 | ↑ ↓ | Move selection |
 | Enter | Copy password and close |
 | ⌥Enter | Copy ID and close |
+| ⇧Enter | Copy the 2FA code and close (entries with an authenticator key; needs Bitwarden Premium) |
 | → / ← | Expand / collapse entry (→ when the cursor is at the end of the query) |
 | Cmd+R | Refresh (Bitwarden sync) |
 | ESC | Close panel |
@@ -84,6 +85,12 @@ The last entry is preselected only when you reopen the panel from the same app w
 
 Pressing `Cmd+\` while Slack is focused auto-fills the search with "slack".
 Supported apps include Slack, Spotify, Figma, Linear, Notion, GitHub, Teams, Discord, Zoom, and more.
+
+### Current site in the browser
+
+In Safari, Chrome, Aside, Edge and Brave, entries matching the site in the current tab are listed first and preselected. An exact host match comes first, then parent and child domains (`naver.com` ↔ `nid.naver.com`).
+
+macOS asks for Automation permission once per browser. Everything else keeps working if you decline, and you can change it later under System Settings → Privacy & Security → Automation.
 
 ### Result ranking
 
@@ -116,6 +123,18 @@ The panel shows the entries it already has and syncs in the background. If the s
 
 For some accounts `bw unlock` needs a server sync after checking the password. In that case unlocking fails offline even with the correct password.
 
+### Auto-lock
+
+The vault locks when the screen locks or the Mac goes to sleep, and the master password is asked for on the next use. Turn it off from the menu bar → **화면 잠금·잠자기 때 자동 잠금** (on by default).
+
+### Diagnostics
+
+Errors go to the macOS unified log. Passwords, tokens, entry contents and visited addresses are not logged.
+
+```bash
+log show --last 1d --predicate 'subsystem == "com.bwautofill.app"'
+```
+
 ### Launch at login
 
 Toggle it from the menu bar → **로그인 시 자동 시작**. A `-` mark means it still has to be allowed under System Settings → General → Login Items.
@@ -131,14 +150,14 @@ Menu bar → **Run Update…** triggers a Terminal session that:
 1. `git pull --ff-only` in the chosen source repo
 2. `./scripts/build.sh`
 3. Quits the running app and waits for it to exit
-4. Replaces the `.app` bundle **at its current location** (wherever it was running from)
+4. Replaces the `.app` bundle **at its current location** (the old app stays if this fails; one previous version is kept next to it as `.BW Autofill.previous`)
 5. Relaunches
 
 On first use you'll be asked to pick your local `bitwarden_autofill` clone; the path is remembered in UserDefaults. Since the app bundle is locally built there is no code-signing/notarization workflow — Gatekeeper does not apply.
 
 ## Permissions
 
-No system permissions are required. The global hotkey uses Carbon `RegisterEventHotKey` and the app only copies to the clipboard, so **Accessibility** is not needed.
+No system permissions are mandatory. Recognizing the current site in a browser needs the optional **Automation** permission. The global hotkey uses Carbon `RegisterEventHotKey` and the app only copies to the clipboard, so **Accessibility** is not needed.
 
 If you granted Accessibility to an older build, you can remove it under **System Settings → Privacy & Security → Accessibility**.
 
@@ -149,6 +168,8 @@ If you granted Accessibility to an older build, you can remove it under **System
 - Session tokens are stored encrypted in the macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`).
 - Password copies are flagged with `org.nspasteboard.ConcealedType` so clipboard managers skip them.
 - The clipboard is auto-cleared 10 seconds after a copy.
+- On screen lock or sleep, `bw serve` is stopped, the stored session token is deleted and the clipboard is cleared.
+- While the vault is unlocked, other programs on this Mac can also reach `127.0.0.1:8087` (`bw serve` has no authentication).
 - **When the app quits, anything we copied that's still on the clipboard is cleared immediately** (matched by `changeCount`).
 - Only a minimal environment is passed to subprocesses (`PATH`, `HOME`, `BW_SESSION`, and `BW_PASSWORD` when needed).
 
@@ -187,6 +208,7 @@ bitwarden_autofill/
 ├── Package.swift
 ├── Info.plist
 ├── scripts/build.sh          # .app bundle build script
+├── scripts/replace_app.sh    # Safe app bundle replacement
 ├── scripts/test.sh           # Test runner (works without Xcode)
 ├── Tests/BWAutofillTests/    # Swift Testing unit tests
 └── Sources/BWAutofill/
@@ -196,7 +218,10 @@ bitwarden_autofill/
     ├── BitwardenAPI.swift     # bw serve REST client (actor)
     ├── BitwardenBackend.swift # bw processes and HTTP (replaced in tests)
     ├── BitwardenModels.swift  # Entry model, status, errors
-    ├── AppContextDetector.swift # Frontmost-app detection
+    ├── AppContextDetector.swift # Initial query per app
+    ├── AutoLockMonitor.swift  # Screen lock and sleep detection
+    ├── BrowserSite.swift      # Current browser site and address matching
+    ├── Log.swift              # Error log without secrets
     ├── SearchPanel.swift      # Floating panel + controller (NSPanel)
     ├── SearchViewModel.swift  # Search, selection, copy and sync logic
     ├── SearchView.swift       # Search UI (SwiftUI)

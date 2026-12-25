@@ -56,13 +56,23 @@ struct SearchView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
+                    if let site = viewModel.matchedSite {
+                        Text("현재 사이트: \(site)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 2)
+                    }
                     ForEach(Array(viewModel.visibleItems.enumerated()), id: \.element.id) { idx, item in
                         ItemRow(
                             item: item,
                             isSelected: idx == viewModel.selectedIndex,
                             isExpanded: viewModel.expandedItemId == item.id,
                             onTap: { viewModel.toggle(at: idx) },
-                            onCopy: { viewModel.copyValue($0, of: item) }
+                            onCopy: { field in Task { await viewModel.copyValue(field, of: item) } }
                         )
                         .id(idx)
                     }
@@ -141,11 +151,11 @@ private struct FooterBar: View {
         HStack(spacing: 6) {
             switch syncState {
             case .idle:
-                Text("↵ 비밀번호   ⌥↵ ID   → 펼치기")
+                Text("↵ 비밀번호   ⌥↵ ID   ⇧↵ 인증 코드   → 펼치기")
                 Spacer()
                 Text("⌘R 동기화")
             case .syncing:
-                Text("↵ 비밀번호   ⌥↵ ID   → 펼치기")
+                Text("↵ 비밀번호   ⌥↵ ID   ⇧↵ 인증 코드   → 펼치기")
                 Spacer()
                 Text("동기화 중…")
             case .failed:
@@ -215,8 +225,14 @@ struct SearchInputView: NSViewRepresentable {
             switch commandSelector {
             case #selector(NSResponder.insertNewline(_:)):
                 // ⌥Enter 가 이 셀렉터로 오는 키 바인딩도 있어 수정키를 함께 확인
-                let isOption = NSApp.currentEvent?.modifierFlags.contains(.option) == true
-                parent.onCopy(isOption ? .username : .password)
+                let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+                if modifiers.contains(.option) {
+                    parent.onCopy(.username)
+                } else if modifiers.contains(.shift) {
+                    parent.onCopy(.totp)
+                } else {
+                    parent.onCopy(.password)
+                }
                 return true
             case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
                 parent.onCopy(.username)
@@ -286,11 +302,14 @@ struct ItemRow: View {
             // 펼쳐진 상태: 복사 버튼들
             if isExpanded {
                 VStack(spacing: 4) {
-                    if let username = CopyField.username.value(in: item) {
+                    if CopyField.username.isAvailable(in: item), let username = item.username {
                         CopyButton(label: CopyField.username.label, value: username) { onCopy(.username) }
                     }
-                    if CopyField.password.value(in: item) != nil {
+                    if CopyField.password.isAvailable(in: item) {
                         CopyButton(label: CopyField.password.label, value: "••••••••") { onCopy(.password) }
+                    }
+                    if CopyField.totp.isAvailable(in: item) {
+                        CopyButton(label: CopyField.totp.label, value: "••••••") { onCopy(.totp) }
                     }
                 }
                 .padding(.horizontal, 10)

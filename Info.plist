@@ -20,6 +20,8 @@
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>브라우저에서 보고 있는 사이트의 로그인 항목을 먼저 표시하기 위해 현재 탭의 주소를 확인합니다. 주소는 저장하거나 전송하지 않습니다.</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>

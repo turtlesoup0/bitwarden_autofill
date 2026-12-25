@@ -49,6 +49,8 @@ enum UnlockError: Error, Equatable, LocalizedError {
     case emptyToken
     /// 잠금 해제는 됐지만 bw serve 기동 실패
     case serveFailed
+    /// 잠금 해제 도중 Vault 가 잠김 (화면 잠금 등)
+    case interrupted
 
     var errorDescription: String? {
         switch self {
@@ -64,6 +66,8 @@ enum UnlockError: Error, Equatable, LocalizedError {
             return "bw CLI를 실행할 수 없습니다. bitwarden-cli 설치(brew install bitwarden-cli)를 확인하세요."
         case .emptyToken:
             return "bw unlock이 세션 토큰을 반환하지 않았습니다."
+        case .interrupted:
+            return "잠금 해제 도중 Vault가 잠겨 취소되었습니다."
         case .serveFailed:
             return "잠금 해제는 됐지만 bw serve를 시작하지 못했습니다. 잠시 후 다시 시도하세요. 반복되면 포트 8087을 다른 프로세스가 사용 중인지 확인하세요."
         }
@@ -107,12 +111,14 @@ struct VaultItem: Codable, Identifiable {
     var isLogin: Bool { type == 1 }
     var username: String? { login?.username }
     var password: String? { login?.password }
-    var uri: String? { login?.uris?.first?.uri }
+    var uris: [String] { login?.uris?.compactMap(\.uri) ?? [] }
+    var hasTOTP: Bool { login?.totp?.isEmpty == false }
 
     struct LoginInfo: Codable {
         let username: String?
         let password: String?
         let uris: [URIInfo]?
+        let totp: String?
     }
 
     struct URIInfo: Codable {

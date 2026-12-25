@@ -12,6 +12,13 @@ actor BitwardenAPI {
     private var serveProcess: ServeHandle?
     private var sessionToken: String?
 
+    /// 잠금 · 잠금 해제마다 증가. await 사이에 값이 바뀌었으면 그 전에 시작한 작업의 결과를 버림
+    private var sessionEpoch = 0
+    private var resumeTask: Task<ResumeResult, Never>?
+    private var lockTask: Task<Void, Never>?
+    /// 저장된 토큰을 읽는 중 (키체인 확인 창에 응답할 때까지 true)
+    private(set) var isWaitingForKeychain = false
+
     /// 캐시
     private var cachedItems: [VaultItem]?
     private var cacheTimestamp: Date?
@@ -41,15 +48,17 @@ actor BitwardenAPI {
 
     /// bw serve 시작 (세션 토큰으로 unlocked 상태)
     func startServe(sessionToken: String) async -> Bool {
+        let epoch = sessionEpoch
         await stopServe()
+        guard epoch == sessionEpoch else { return false }
         self.sessionToken = sessionToken
 
         guard await ensurePortAvailable() else {
-            #if DEBUG
-            print("[BitwardenAPI] 포트 \(port) 점유 중 — bw serve 시작 불가")
-            #endif
+            Log.error("포트 \(port) 점유 중 — bw serve 시작 불가")
             return false
         }
+        // 준비하는 동안 잠갔다면 띄우지 않음
+        guard epoch == sessionEpoch else { return false }
 
         // loopback 바인딩으로 외부 접근 차단
         let arguments = ["serve", "--hostname", "127.0.0.1", "--port", String(port)]
@@ -66,19 +75,14 @@ actor BitwardenAPI {
             serveProcess = try backend.launchServe(executable: bwPath, arguments: arguments, environment: environment)
 
             let ready = await waitForServer(timeout: serveStartTimeout)
-            #if DEBUG
-            if ready {
-                print("[BitwardenAPI] bw serve 시작됨 (port: \(port))")
-            } else {
-                print("[BitwardenAPI] bw serve 시작 타임아웃")
+            if !ready {
+                Log.error("bw serve 가 \(serveStartTimeout)초 안에 준비되지 않음")
+                // 잠금 뒤 새로 시작된 serve 를 건드리지 않도록 확인
+                if epoch == sessionEpoch { await stopServe() }
             }
-            #endif
-            if !ready { await stopServe() }
             return ready
         } catch {
-            #if DEBUG
-            print("[BitwardenAPI] bw serve 시작 실패: \(error)")
-            #endif
+            Log.error("bw serve 시작 실패: \(error.localizedDescription)")
             return false
         }
     }
@@ -172,6 +176,10 @@ actor BitwardenAPI {
 
     /// bw unlock (비밀번호는 BW_PASSWORD 환경변수로 전달) → 세션 토큰 반환
     func unlock(password: String) async -> Result<String, UnlockError> {
+        // 진행 중인 bw lock 이 새 세션까지 잠그지 않도록 먼저 끝냄
+        if let lockTask { await lockTask.value }
+
+        let epoch = sessionEpoch
         let result = await runCLI(["unlock", "--passwordenv", "BW_PASSWORD", "--raw"], passwordEnv: password)
         if result.timedOut { return .failure(.timedOut) }
         if result.exitCode == -1 && result.stdout == nil {
@@ -183,9 +191,16 @@ actor BitwardenAPI {
 
         let token = (result.stdout ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return .failure(.emptyToken) }
+        guard epoch == sessionEpoch else { return .failure(.interrupted) }
 
+        sessionEpoch += 1
+        let unlockedEpoch = sessionEpoch
         sessionToken = token
-        tokenStore.save(token)
+        if await !tokenStore.save(token) { Log.error("세션 토큰을 키체인에 저장하지 못함") }
+        guard unlockedEpoch == sessionEpoch else {
+            await tokenStore.delete()
+            return .failure(.interrupted)
+        }
         return .success(token)
     }
 
@@ -196,62 +211,86 @@ actor BitwardenAPI {
         case .failure(let error):
             return error
         case .success(let token):
-            return await startServe(sessionToken: token) ? nil : .serveFailed
+            let epoch = sessionEpoch
+            if await startServe(sessionToken: token) { return nil }
+            return epoch == sessionEpoch ? .serveFailed : .interrupted
         }
     }
 
     /// 저장된 토큰으로 bw serve 를 띄워 unlocked 세션 복원
+    /// 이미 복원 중이면 그 결과를 함께 기다림 (키체인 확인 창이 여러 번 뜨지 않도록)
     func resumeSession() async -> ResumeResult {
+        if let resumeTask { return await resumeTask.value }
+        let task = Task {
+            defer { resumeTask = nil }
+            return await performResume()
+        }
+        resumeTask = task
+        return await task.value
+    }
+
+    private func performResume() async -> ResumeResult {
         if isServing, await getStatus() == .unlocked {
             return .unlocked
         }
 
-        guard let token = tokenStore.load() else { return .noToken }
+        let epoch = sessionEpoch
+        isWaitingForKeychain = true
+        let stored = await tokenStore.load()
+        isWaitingForKeychain = false
 
-        guard await startServe(sessionToken: token) else {
-            // 포트 점유 등 환경 문제일 수 있으므로 토큰은 유지
-            return .serveFailed
-        }
+        // 기다리는 동안 잠갔거나 비밀번호로 잠금 해제했다면 읽어 온 토큰은 쓰지 않음
+        guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
+        guard let token = stored else { return .noToken }
 
-        if await getStatus() == .unlocked {
-            return .unlocked
-        }
+        let started = await startServe(sessionToken: token)
+        guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
+        // 포트 점유 등 환경 문제일 수 있으므로 토큰은 유지
+        guard started else { return .serveFailed }
+
+        let status = await getStatus()
+        guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
+        if status == .unlocked { return .unlocked }
 
         // serve 는 떴지만 locked → 토큰이 stale (다른 곳에서 bw lock 등)
-        #if DEBUG
-        print("[BitwardenAPI] 저장된 토큰이 stale — 폐기")
-        #endif
-        await stopServe()
+        Log.notice("저장된 세션이 만료되어 폐기")
         sessionToken = nil
-        tokenStore.delete()
+        await stopServe()
+        guard epoch == sessionEpoch else { return isServing ? .unlocked : .noToken }
+        await tokenStore.delete()
         return .tokenExpired
     }
 
+    /// serve 종료 → 저장된 토큰 삭제 → bw lock
     func lock() async {
-        await stopServe()
-        _ = await runCLI(["lock"])
+        sessionEpoch += 1
         sessionToken = nil
-        tokenStore.delete()
+        if let lockTask { return await lockTask.value }
+        let task = Task {
+            defer { lockTask = nil }
+            await stopServe()
+            await tokenStore.delete()
+            _ = await runCLI(["lock"])
+        }
+        lockTask = task
+        await task.value
     }
 
     // MARK: - 데이터 조회 (REST API)
 
     /// 로그인 항목 검색 (클라이언트 사이드 필터링 + 점수 기반 정렬)
-    func listItems(search: String?) async throws -> [VaultItem] {
+    /// siteHost: 브라우저에서 보고 있는 사이트. 일치하는 항목을 앞에 놓음
+    func listItems(search: String?, siteHost: String? = nil) async throws -> [VaultItem] {
         let allItems = try await loadAllItems()
 
-        guard let search = search, !search.isEmpty else {
-            return allItems
-        }
-
-        let query = search.lowercased()
-        let scored = allItems.compactMap { item -> (item: VaultItem, score: Int)? in
-            let score = Self.matchScore(for: item, query: query)
-            return score > 0 ? (item, score) : nil
+        let query = (search ?? "").lowercased()
+        let scored = allItems.compactMap { item -> (item: VaultItem, score: Int, site: Int)? in
+            let score = query.isEmpty ? 1 : Self.matchScore(for: item, query: query)
+            return score > 0 ? (item, score, item.siteScore(for: siteHost)) : nil
         }
         // Swift sorted(by:)는 stable 정렬 — 동점 시 원본 순서 유지
         return scored
-            .sorted { $0.score > $1.score }
+            .sorted { ($0.score, $0.site) > ($1.score, $1.site) }
             .map { $0.item }
     }
 
@@ -264,8 +303,7 @@ actor BitwardenAPI {
         if name.contains(query) { return 300 }
 
         let username = (item.username ?? "").lowercased()
-        let uri = (item.uri ?? "").lowercased()
-        if username.contains(query) || uri.contains(query) { return 100 }
+        if username.contains(query) || item.uris.contains(where: { $0.lowercased().contains(query) }) { return 100 }
         return 0
     }
 
@@ -281,9 +319,6 @@ actor BitwardenAPI {
         }
 
         guard let data = await httpGet(path: "/list/object/items") else {
-            #if DEBUG
-            print("[BitwardenAPI] 항목 조회 실패 (HTTP)")
-            #endif
             throw LoadError.httpFailure
         }
         // 응답을 기다리는 동안 잠갔다면 목록을 다시 캐시에 남기지 않음
@@ -301,16 +336,12 @@ actor BitwardenAPI {
             let loginItems = allItems.filter { $0.isLogin }
             cachedItems = loginItems
             cacheTimestamp = Date()
-            #if DEBUG
-            print("[BitwardenAPI] 로그인 항목 \(loginItems.count)개 로드 완료")
-            #endif
             return loginItems
         } catch let error as LoadError {
             throw error
         } catch {
-            #if DEBUG
-            print("[BitwardenAPI] JSON 파싱 오류: \(error)")
-            #endif
+            // 오류 설명에 항목 값이 들어갈 수 있어 종류만 기록
+            Log.error("항목 목록 해석 실패: \(type(of: error))")
             throw LoadError.parseFailure
         }
     }
@@ -321,6 +352,17 @@ actor BitwardenAPI {
         cachedItems = nil
         cacheTimestamp = nil
         return true
+    }
+
+    /// 2단계 인증 코드. 코드가 없거나 계정에서 지원하지 않으면 nil
+    func totpCode(itemId: String) async -> String? {
+        guard isServing,
+              let data = await httpGet(path: "/object/totp/\(itemId)"),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["success"] as? Bool == true,
+              let code = (json["data"] as? [String: Any])?["data"] as? String,
+              !code.isEmpty else { return nil }
+        return code
     }
 
     // MARK: - HTTP 클라이언트 (비동기)
@@ -353,6 +395,12 @@ actor BitwardenAPI {
             env["BW_PASSWORD"] = password
         }
 
-        return await backend.runCLI(executable: bwPath, arguments: args, environment: env)
+        let result = await backend.runCLI(executable: bwPath, arguments: args, environment: env)
+        if result.timedOut || result.exitCode != 0 {
+            let secrets = [passwordEnv, env["BW_SESSION"]].compactMap { $0 }
+            let reason = result.timedOut ? "시간 초과" : "종료 코드 \(result.exitCode)"
+            Log.error("bw \(args.first ?? "") 실패 (\(reason)): \(Log.sanitize(result.stderr ?? "", removing: secrets))")
+        }
+        return result
     }
 }

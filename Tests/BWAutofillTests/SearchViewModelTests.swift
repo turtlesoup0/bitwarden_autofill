@@ -6,7 +6,7 @@ import Testing
 @MainActor
 private final class Recorder {
     var copies: [(text: String, isSecret: Bool)] = []
-    var used: [(query: String, itemId: String)] = []
+    var used: [(query: String, itemId: String, siteHost: String?)] = []
     var dismissCount = 0
     var unlockCount = 0
 }
@@ -17,7 +17,10 @@ private struct Harness {
     let recorder = Recorder()
     let viewModel: SearchViewModel
 
-    init(items: [[String: Any]], query: String = "", initialItemId: String? = nil, serving: Bool = true) async {
+    init(
+        items: [[String: Any]], query: String = "", initialItemId: String? = nil, initialSiteHost: String? = nil,
+        site: (() async -> String?)? = nil, serving: Bool = true
+    ) async {
         backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
         backend.getResponses["/list/object/items"] = Fixture.items(items)
         let api = BitwardenAPI(port: 18087, backend: backend, tokenStore: FakeTokenStore(), serveStartTimeout: 0.5)
@@ -28,8 +31,10 @@ private struct Harness {
             bitwardenAPI: api,
             initialSearch: query,
             initialItemId: initialItemId,
+            initialSiteHost: initialSiteHost,
+            resolveSiteHost: site,
             copy: { recorder.copies.append(($0, $1)) },
-            onUsed: { recorder.used.append(($0, $1)) },
+            onUsed: { recorder.used.append(($0, $1, $2)) },
             onDismiss: { recorder.dismissCount += 1 },
             onRequestUnlock: { recorder.unlockCount += 1 }
         )
@@ -217,9 +222,157 @@ struct SearchCopyTests {
     }
 }
 
+@MainActor
+@Suite("현재 사이트 우선 표시")
+struct SearchSiteTests {
+    private let items = [
+        Fixture.login("a", name: "Alpha", uri: "https://alpha.test/login"),
+        Fixture.login("b", name: "Beta", uri: "https://beta.test"),
+        Fixture.login("c", name: "Gamma", uri: "https://gamma.test"),
+    ]
+
+    @Test("검색어 없이 열면 현재 사이트 항목이 맨 위에 선택됨")
+    func siteFirst() async {
+        let h = await Harness(items: items, site: { "beta.test" })
+        await h.viewModel.open()
+        await h.viewModel.copySelected(.password)
+
+        #expect(h.viewModel.visibleItems.map(\.id) == ["b", "a", "c"])
+        #expect(h.viewModel.matchedSite == "beta.test")
+        #expect(h.recorder.copies.map(\.text) == ["pw-b"])
+        #expect(h.recorder.used.first?.siteHost == "beta.test")
+    }
+
+    @Test("사이트 확인이 끝나기 전에 Enter 를 눌러도 현재 사이트 항목을 복사", .timeLimit(.minutes(1)))
+    func copyWaitsForSite() async {
+        let h = await Harness(items: items, site: {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            return "gamma.test"
+        })
+        await h.viewModel.open()
+        await h.viewModel.copySelected(.password)
+        #expect(h.recorder.copies.map(\.text) == ["pw-c"])
+    }
+
+    @Test("그사이 다른 사이트로 옮겼으면 직전 항목과 검색어를 쓰지 않음")
+    func otherSiteDropsMemory() async {
+        let h = await Harness(items: items, query: "alpha", initialItemId: "a", initialSiteHost: "alpha.test", site: { "beta.test" })
+        await h.viewModel.open()
+        await h.viewModel.copySelected(.password)
+        #expect(h.viewModel.query.isEmpty)
+        #expect(h.recorder.copies.map(\.text) == ["pw-b"])
+    }
+
+    @Test("같은 사이트면 직전 항목을 이어서 선택")
+    func sameSiteKeepsMemory() async {
+        let h = await Harness(items: items, initialItemId: "c", initialSiteHost: "alpha.test", site: { "alpha.test" })
+        await h.viewModel.open()
+        await h.viewModel.copySelected(.password)
+        #expect(h.recorder.copies.map(\.text) == ["pw-c"])
+    }
+
+    @Test("사용자가 이미 선택을 옮겼으면 그 항목을 유지", .timeLimit(.minutes(1)))
+    func keepsUserSelection() async {
+        let h = await Harness(items: items, site: {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            return "gamma.test"
+        })
+        let vm = h.viewModel
+        await vm.open()
+        vm.moveDown()
+        #expect(await eventually { vm.siteHost != nil && vm.visibleItems.first?.id == "c" })
+        await vm.copySelected(.password)
+        #expect(h.recorder.copies.map(\.text) == ["pw-b"])
+    }
+
+    @Test("권한 거부 등으로 사이트를 모르면 기존처럼 동작")
+    func unknownSite() async {
+        let h = await Harness(items: items, initialItemId: "b", site: { nil })
+        await h.viewModel.open()
+        await h.viewModel.copySelected(.password)
+        #expect(h.viewModel.matchedSite == nil)
+        #expect(h.recorder.copies.map(\.text) == ["pw-b"])
+    }
+}
+
+@MainActor
+@Suite("인증 코드 복사")
+struct SearchTOTPTests {
+    private func item() -> [String: Any] {
+        ["id": "a", "type": 1, "name": "A", "login": ["password": "pw", "totp": "SECRETSEED"]]
+    }
+
+    @Test("⇧Enter: 코드를 받아 비밀로 복사하고 닫기")
+    func copiesCode() async {
+        let h = await Harness(items: [item()])
+        h.backend.getResponses["/object/totp/a"] = Data(#"{"success":true,"data":{"object":"string","data":"123456"}}"#.utf8)
+        await h.viewModel.search()
+        await h.viewModel.copySelected(.totp)
+        #expect(h.recorder.copies.map(\.text) == ["123456"])
+        #expect(h.recorder.copies.map(\.isSecret) == [true])
+        #expect(h.recorder.dismissCount == 1)
+    }
+
+    @Test("코드를 받지 못하면 시드를 복사하지 않고 안내")
+    func failure() async {
+        let h = await Harness(items: [item()])
+        await h.viewModel.search()
+        await h.viewModel.copySelected(.totp)
+        #expect(h.recorder.copies.isEmpty)
+        #expect(h.recorder.dismissCount == 0)
+        #expect(h.viewModel.notice?.isSuccess == false)
+    }
+}
+
+@Suite("사이트 주소 비교")
+struct BrowserSiteTests {
+    @Test("주소에서 호스트 추출", arguments: [
+        ("https://www.GitHub.com/login?a=1", "github.com"),
+        ("github.com", "github.com"),
+        ("http://localhost:3000/x", "localhost"),
+        ("androidapp://com.example.app", nil),
+        ("chrome://settings", nil),
+        ("", nil),
+    ] as [(String, String?)])
+    func hosts(uri: String, expected: String?) {
+        #expect(BrowserSite.host(from: uri) == expected)
+    }
+
+    @Test("같은 호스트 > 상위·하위 도메인 > 무관", arguments: [
+        ("naver.com", "naver.com", 2),
+        ("naver.com", "nid.naver.com", 1),
+        ("nid.naver.com", "naver.com", 1),
+        ("evil-naver.com", "naver.com", 0),
+        ("naver.com.evil.test", "naver.com", 0),
+        ("com", "naver.com", 0),
+        ("a.co.kr", "b.co.kr", 0),
+    ])
+    func scores(item: String, page: String, expected: Int) {
+        #expect(BrowserSite.score(itemHost: item, pageHost: page) == expected)
+    }
+
+    @Test("지원하지 않는 앱은 확인하지 않음")
+    func unsupported() async {
+        let backend = FakeBackend()
+        #expect(await BrowserSite.currentHost(bundleId: "com.apple.mail", backend: backend) == nil)
+        #expect(backend.cliCalls.isEmpty)
+    }
+
+    @Test("osascript 결과 해석, 실패와 내부 페이지는 nil", arguments: [
+        ("https://nid.naver.com/x\n", Int32(0), "nid.naver.com"),
+        ("about:blank\n", Int32(0), nil),
+        ("", Int32(1), nil),
+    ] as [(String, Int32, String?)])
+    func currentHost(output: String, exitCode: Int32, expected: String?) async {
+        let backend = FakeBackend()
+        backend.cliResults["-e"] = CLIResult(stdout: output, stderr: "", exitCode: exitCode)
+        #expect(await BrowserSite.currentHost(bundleId: "com.apple.Safari", backend: backend) == expected)
+    }
+}
+
 @Suite("직전 항목 기억")
 struct PanelMemoryTests {
-    private let memory = PanelMemory(query: "git", itemId: "1", bundleId: "com.apple.Safari", date: Date(timeIntervalSince1970: 1000))
+    private let memory = PanelMemory(query: "git", itemId: "1", bundleId: "com.apple.Safari", siteHost: nil, date: Date(timeIntervalSince1970: 1000))
 
     @Test("같은 앱에서 2분 안에 다시 열 때만 유효")
     func validity() {

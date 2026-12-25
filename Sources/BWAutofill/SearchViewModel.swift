@@ -19,19 +19,24 @@ enum SyncState {
 enum CopyField {
     case username
     case password
+    case totp
 
     var label: String {
         switch self {
         case .username: return "ID"
         case .password: return "비밀번호"
+        case .totp: return "인증 코드"
         }
     }
 
-    var isSecret: Bool { self == .password }
+    var isSecret: Bool { self != .username }
 
-    func value(in item: VaultItem) -> String? {
-        let value = self == .username ? item.username : item.password
-        return value?.isEmpty == false ? value : nil
+    func isAvailable(in item: VaultItem) -> Bool {
+        switch self {
+        case .username: return item.username?.isEmpty == false
+        case .password: return item.password?.isEmpty == false
+        case .totp: return item.hasTOTP
+        }
     }
 }
 
@@ -52,6 +57,15 @@ class SearchViewModel: ObservableObject {
     @Published private(set) var expandedItemId: String?
     @Published private(set) var notice: Notice?
 
+    /// 브라우저에서 보고 있는 사이트 (알 수 없으면 nil)
+    @Published private(set) var siteHost: String?
+
+    /// 현재 사이트와 일치하는 항목이 맨 위에 있을 때 그 사이트
+    var matchedSite: String? {
+        guard query.isEmpty, let siteHost, visibleItems.first?.siteScore(for: siteHost) ?? 0 > 0 else { return nil }
+        return siteHost
+    }
+
     /// 목록에 표시하는 최대 항목 수
     static let maxVisibleItems = 20
 
@@ -71,9 +85,12 @@ class SearchViewModel: ObservableObject {
     }
 
     private let bitwardenAPI: BitwardenAPI
+    private let initialSearch: String
     private let initialItemId: String?
+    private let initialSiteHost: String?
+    private let resolveSiteHost: (() async -> String?)?
     private let copy: (_ text: String, _ isSecret: Bool) -> Void
-    private let onUsed: (_ query: String, _ itemId: String) -> Void
+    private let onUsed: (_ query: String, _ itemId: String, _ siteHost: String?) -> Void
     private let onDismiss: () -> Void
     private let onRequestUnlock: () -> Void
 
@@ -82,19 +99,27 @@ class SearchViewModel: ObservableObject {
     private var loadGeneration = 0
     /// 현재 loadState 를 만든 검색어
     private var loadedQuery: String?
+    private var siteTask: Task<Void, Never>?
+    /// 사용자가 선택을 직접 옮겼는지 (옮겼으면 사이트 확인 결과로 선택을 바꾸지 않음)
+    private var hasNavigated = false
 
     init(
         bitwardenAPI: BitwardenAPI,
         initialSearch: String,
         initialItemId: String? = nil,
+        initialSiteHost: String? = nil,
+        resolveSiteHost: (() async -> String?)? = nil,
         copy: @escaping (_ text: String, _ isSecret: Bool) -> Void = {
             SecurityManager.secureClipboard(text: $0, concealed: $1)
         },
-        onUsed: @escaping (_ query: String, _ itemId: String) -> Void = { _, _ in },
+        onUsed: @escaping (_ query: String, _ itemId: String, _ siteHost: String?) -> Void = { _, _, _ in },
         onDismiss: @escaping () -> Void,
         onRequestUnlock: @escaping () -> Void
     ) {
         self.query = initialSearch
+        self.initialSearch = initialSearch
+        self.initialSiteHost = initialSiteHost
+        self.resolveSiteHost = resolveSiteHost
         self.bitwardenAPI = bitwardenAPI
         self.initialItemId = initialItemId
         self.copy = copy
@@ -107,11 +132,39 @@ class SearchViewModel: ObservableObject {
 
     /// 패널이 열릴 때: 가진 목록을 먼저 표시하고 동기화는 그 뒤에 진행
     func open() async {
-        await search()
-        if let index = visibleItems.firstIndex(where: { $0.id == initialItemId }) {
-            selectedIndex = index
+        if let resolveSiteHost {
+            siteTask = Task {
+                let host = await resolveSiteHost()
+                await apply(siteHost: host)
+            }
         }
+        await load(keepingSelection: true)
+        // 사이트 확인이 먼저 끝났다면 그 선택을 유지
+        if siteHost == nil { select(itemId: initialItemId) }
         await sync()
+    }
+
+    /// 현재 사이트의 항목을 맨 위로. 사용자가 이미 입력하거나 선택을 옮겼으면 순서만 반영
+    private func apply(siteHost host: String?) async {
+        guard let host else { return }
+        siteHost = host
+        guard query == initialSearch, !hasNavigated else {
+            await load(keepingSelection: true)
+            return
+        }
+        // 직전 항목은 같은 사이트일 때만 이어 씀 (다른 사이트의 비밀번호를 복사하지 않도록)
+        let isSameSite = host == initialSiteHost
+        if !isSameSite, !query.isEmpty {
+            query = ""
+            searchTask?.cancel()
+        }
+        await load(keepingSelection: false)
+        if isSameSite, !hasNavigated { select(itemId: initialItemId) }
+    }
+
+    private func select(itemId: String?) {
+        guard !hasNavigated, let index = visibleItems.firstIndex(where: { $0.id == itemId }) else { return }
+        selectedIndex = index
     }
 
     func refresh() {
@@ -159,7 +212,7 @@ class SearchViewModel: ObservableObject {
 
     private func fetch(_ query: String) async -> LoadState {
         do {
-            return .loaded(try await bitwardenAPI.listItems(search: query))
+            return .loaded(try await bitwardenAPI.listItems(search: query, siteHost: siteHost))
         } catch {
             return .error(
                 message: error.localizedDescription,
@@ -171,10 +224,12 @@ class SearchViewModel: ObservableObject {
     // MARK: - 선택
 
     func moveUp() {
+        hasNavigated = true
         if selectedIndex > 0 { selectedIndex -= 1 }
     }
 
     func moveDown() {
+        hasNavigated = true
         if selectedIndex < visibleItems.count - 1 { selectedIndex += 1 }
     }
 
@@ -195,6 +250,7 @@ class SearchViewModel: ObservableObject {
     /// 마우스 클릭: 선택하면서 펼치기/접기
     func toggle(at index: Int) {
         guard visibleItems.indices.contains(index) else { return }
+        hasNavigated = true
         selectedIndex = index
         if !expandSelected() { _ = collapseSelected() }
     }
@@ -203,6 +259,8 @@ class SearchViewModel: ObservableObject {
 
     /// 키보드: 선택 항목의 필드를 복사하고 패널 닫기
     func copySelected(_ field: CopyField) async {
+        // 현재 사이트를 확인하는 중이면 끝난 뒤의 목록에서 복사
+        if query == initialSearch, !hasNavigated { await siteTask?.value }
         // 입력 직후라 목록이 아직 이전 검색어의 결과라면, 엉뚱한 항목을 복사하지 않도록 새로 조회
         if loadedQuery != query {
             searchTask?.cancel()
@@ -213,16 +271,26 @@ class SearchViewModel: ObservableObject {
             requestUnlock()
             return
         }
-        guard let item = selectedItem, copyValue(field, of: item) else { return }
-        onUsed(query, item.id)
+        guard let item = selectedItem, await copyValue(field, of: item) else { return }
+        onUsed(query, item.id, siteHost)
         dismiss()
     }
 
     /// 필드 복사 + 안내 표시. 값이 없으면 false
     @discardableResult
-    func copyValue(_ field: CopyField, of item: VaultItem) -> Bool {
-        guard let value = field.value(in: item) else {
+    func copyValue(_ field: CopyField, of item: VaultItem) async -> Bool {
+        guard field.isAvailable(in: item) else {
             show(Notice(text: "\(field.label) 없음", isSuccess: false))
+            return false
+        }
+        let value: String?
+        switch field {
+        case .username: value = item.username
+        case .password: value = item.password
+        case .totp: value = await bitwardenAPI.totpCode(itemId: item.id)
+        }
+        guard let value else {
+            show(Notice(text: "\(field.label)를 가져오지 못했습니다", isSuccess: false))
             return false
         }
         copy(value, field.isSecret)

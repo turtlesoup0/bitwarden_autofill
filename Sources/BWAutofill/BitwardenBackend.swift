@@ -29,18 +29,25 @@ protocol BitwardenBackend {
     func httpPost(_ url: URL) async -> Data?
 }
 
-/// 세션 토큰 영속 저장소
+/// 세션 토큰 영속 저장소. 키체인 확인 창 때문에 오래 걸릴 수 있어 async
 protocol SessionTokenStore {
-    @discardableResult func save(_ token: String) -> Bool
-    func load() -> String?
-    @discardableResult func delete() -> Bool
+    @discardableResult func save(_ token: String) async -> Bool
+    func load() async -> String?
+    @discardableResult func delete() async -> Bool
 }
 
 /// Keychain 기반 토큰 저장소 (SecurityManager 위임)
 struct KeychainSessionTokenStore: SessionTokenStore {
-    func save(_ token: String) -> Bool { SecurityManager.saveSessionToken(token) }
-    func load() -> String? { SecurityManager.loadSessionToken() }
-    func delete() -> Bool { SecurityManager.deleteSessionToken() }
+    func save(_ token: String) async -> Bool { await Self.run { SecurityManager.saveSessionToken(token) } }
+    func load() async -> String? { await Self.run { SecurityManager.loadSessionToken() } }
+    func delete() async -> Bool { await Self.run { SecurityManager.deleteSessionToken() } }
+
+    /// Keychain API 는 확인 창에 응답할 때까지 스레드를 막으므로 별도 스레드에서 실행
+    private static func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
+        }
+    }
 }
 
 /// 실제 Process / URLSession 기반 백엔드
@@ -84,9 +91,7 @@ struct SystemBitwardenBackend: BitwardenBackend {
             // 우리가 띄우는 형태의 bw serve 만 종료 — 다른 프로세스는 건드리지 않음
             guard command.contains("bw serve"), command.contains("--port \(port)") else { continue }
             if kill(pid, SIGTERM) == 0 {
-                #if DEBUG
-                print("[BitwardenAPI] 고아 bw serve 종료 (pid: \(pid))")
-                #endif
+                Log.notice("고아 bw serve 종료 (pid \(pid))")
                 terminated = true
             }
         }
@@ -113,9 +118,7 @@ struct SystemBitwardenBackend: BitwardenBackend {
         do {
             try process.run()
         } catch {
-            #if DEBUG
-            print("[BitwardenAPI] CLI 실행 오류: \(error)")
-            #endif
+            Log.error("실행할 수 없음: \(executable) — \(error.localizedDescription)")
             process.terminationHandler = nil
             group.leave()
             return CLIResult(stdout: nil, stderr: nil, exitCode: -1)
@@ -171,12 +174,7 @@ struct SystemBitwardenBackend: BitwardenBackend {
     }
 
     func httpGet(_ url: URL) async -> Data? {
-        do {
-            let (data, response) = try await urlSession.data(from: url)
-            return Self.okBody(data, response)
-        } catch {
-            return nil
-        }
+        await send(URLRequest(url: url))
     }
 
     func httpPost(_ url: URL) async -> Data? {
@@ -184,18 +182,32 @@ struct SystemBitwardenBackend: BitwardenBackend {
         request.httpMethod = "POST"
         // 클라우드 동기화는 로컬 조회보다 오래 걸림
         request.timeoutInterval = 30
+        return await send(request)
+    }
+
+    private func send(_ request: URLRequest) async -> Data? {
         do {
             let (data, response) = try await urlSession.data(for: request)
-            return Self.okBody(data, response)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
+                // 실패 응답의 message 만 기록 (예: "Syncing failed: ...")
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let message = json?["message"] as? String ?? ""
+                Log.error("bw serve 오류 \(Self.label(request)): HTTP \(status) \(Log.sanitize(message))")
+                return nil
+            }
+            return data
+        } catch let error as URLError where error.code == .cannotConnectToHost {
+            // serve 기동 전 준비 확인에서 늘 발생하므로 기록하지 않음
+            return nil
         } catch {
+            Log.error("bw serve 통신 실패 \(Self.label(request)): \((error as NSError).code)")
             return nil
         }
     }
 
-    private static func okBody(_ data: Data, _ response: URLResponse) -> Data? {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            return nil
-        }
-        return data
+    /// 항목 ID 가 든 경로는 앞부분만 기록
+    private static func label(_ request: URLRequest) -> String {
+        "/" + (request.url?.pathComponents.dropFirst().prefix(2).joined(separator: "/") ?? "")
     }
 }

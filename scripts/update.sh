@@ -74,8 +74,7 @@ if [ -d "$TARGET_APP" ] && [ ! -w "$TARGET_DIR" ]; then
     exit 1
 fi
 
-rm -rf "$TARGET_APP"
-cp -R "$REPO_DIR/dist/$APP_NAME" "$TARGET_APP"
+"$REPO_DIR/scripts/replace_app.sh" "$REPO_DIR/dist/$APP_NAME" "$TARGET_APP"
 
 # LaunchServices에 번들 재등록 (방금 복사된 위치의 -600 에러 방지)
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"

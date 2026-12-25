@@ -20,6 +20,8 @@ final class FakeBackend: BitwardenBackend {
     /// URL path → GET 응답. 포트에서 서버(우리 serve 또는 고아 serve)가 떠 있을 때만 응답
     var getResponses: [String: Data] = [:]
     var launchError: Error?
+    /// CLI 결과를 돌려주기 전에 실행할 훅 (서브커맨드별 경쟁 상황 재현용)
+    var onCLI: ((String) async -> Void)?
 
     /// 이전 실행이 남긴 고아 bw serve 가 포트를 점유 중인지
     var orphanServeRunning = false
@@ -30,6 +32,7 @@ final class FakeBackend: BitwardenBackend {
     /// launchServe 직후 실행할 훅 (경쟁 상황 재현용)
     var onLaunch: (() -> Void)?
 
+    var onOrphanTermination: (() async -> Void)?
     /// POST 성공 여부 (false = 오프라인 등으로 동기화 실패)
     var postSucceeds = true
     /// POST 응답 전에 실행할 훅
@@ -42,6 +45,7 @@ final class FakeBackend: BitwardenBackend {
 
     func runCLI(executable: String, arguments: [String], environment: [String: String]) async -> CLIResult {
         cliCalls.append((arguments, environment))
+        await onCLI?(arguments.first ?? "")
         return cliResults[arguments.first ?? ""] ?? CLIResult(stdout: nil, stderr: nil, exitCode: 1)
     }
 
@@ -56,6 +60,7 @@ final class FakeBackend: BitwardenBackend {
 
     func terminateOrphanServe(port: Int) async -> Bool {
         orphanTerminationPorts.append(port)
+        await onOrphanTermination?()
         guard orphanServeRunning, canTerminateOrphan else { return false }
         orphanServeRunning = false
         return true
@@ -87,6 +92,43 @@ final class FakeTokenStore: SessionTokenStore {
         token = nil
         return true
     }
+}
+
+/// load 가 키체인 확인 창처럼 응답을 기다리는 저장소
+final class PromptingTokenStore: SessionTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [CheckedContinuation<String?, Never>] = []
+    private var _loadCount = 0
+    var loadCount: Int { lock.withLock { _loadCount } }
+
+    func save(_ token: String) async -> Bool { true }
+    func delete() async -> Bool { true }
+    func load() async -> String? {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                _loadCount += 1
+                waiters.append(continuation)
+            }
+        }
+    }
+
+    /// 확인 창에 응답
+    func answer(_ token: String?) {
+        let pending = lock.withLock { () -> [CheckedContinuation<String?, Never>] in
+            defer { waiters = [] }
+            return waiters
+        }
+        pending.forEach { $0.resume(returning: token) }
+    }
+}
+
+/// 조건이 참이 될 때까지 최대 2초 대기
+func eventually(_ condition: () async -> Bool) async -> Bool {
+    for _ in 0..<200 {
+        if await condition() { return true }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return false
 }
 
 // MARK: - 응답 픽스처
@@ -551,6 +593,108 @@ struct ResumeSessionTests {
     }
 }
 
+// MARK: - 키체인 대기
+
+@Suite("키체인 확인 창 대기")
+struct KeychainPromptTests {
+    private func makeWaitingAPI() async -> (BitwardenAPI, FakeBackend, PromptingTokenStore, Task<ResumeResult, Never>) {
+        let backend = FakeBackend()
+        backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
+        backend.cliResults["status"] = Fixture.cliStatus("locked")
+        let store = PromptingTokenStore()
+        let api = BitwardenAPI(port: 18087, backend: backend, tokenStore: store, serveStartTimeout: 0.5)
+        let resume = Task { await api.resumeSession() }
+        _ = await eventually { store.loadCount > 0 }
+        return (api, backend, store, resume)
+    }
+
+    // 버그: 키체인 창이 떠 있는 동안 actor 가 막혀 단축키 · 상태 조회 · 앱 종료가 모두 멈춤
+    @Test("응답을 기다리는 동안에도 다른 호출은 동작", .timeLimit(.minutes(1)))
+    func otherCallsWorkWhileWaiting() async {
+        let (api, _, store, resume) = await makeWaitingAPI()
+
+        #expect(await api.isWaitingForKeychain)
+        #expect(await api.getStatus() == .locked)
+        await api.stopServe()
+
+        store.answer("tok")
+        #expect(await resume.value == .unlocked)
+        #expect(await !api.isWaitingForKeychain)
+    }
+
+    @Test("동시에 복원을 요청해도 키체인은 한 번만 읽고 serve 도 한 번만 기동", .timeLimit(.minutes(1)))
+    func concurrentResumesShareOnePrompt() async {
+        let (api, backend, store, first) = await makeWaitingAPI()
+        let second = Task { await api.resumeSession() }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(store.loadCount == 1)
+        store.answer("tok")
+        #expect(await first.value == .unlocked)
+        #expect(await second.value == .unlocked)
+        #expect(backend.launches.count == 1)
+    }
+
+    @Test("기다리는 동안 잠갔다면 나중에 응답해도 다시 열리지 않음", .timeLimit(.minutes(1)))
+    func lockWhileWaiting() async {
+        let (api, backend, store, resume) = await makeWaitingAPI()
+
+        await api.lock()
+        store.answer("tok")
+
+        #expect(await resume.value == .noToken)
+        #expect(backend.launches.isEmpty)
+    }
+}
+
+@Suite("잠금과 잠금 해제가 겹칠 때")
+struct LockRaceTests {
+    @Test("bw unlock 도중 잠그면 토큰을 버리고 interrupted")
+    func lockDuringUnlock() async {
+        let backend = FakeBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "tok", stderr: "", exitCode: 0)
+        backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
+        let store = FakeTokenStore()
+        let api = makeAPI(backend: backend, store: store)
+        backend.onCLI = { if $0 == "unlock" { await api.lock() } }
+
+        #expect(await api.unlockAndServe(password: "master") == .interrupted)
+        #expect(store.token == nil)
+        #expect(backend.launches.isEmpty)
+    }
+
+    @Test("bw lock 이 끝나기 전에 시작한 잠금 해제는 그 뒤에 실행되어 새 토큰을 유지", .timeLimit(.minutes(1)))
+    func unlockWaitsForLock() async {
+        let backend = FakeBackend()
+        backend.cliResults["unlock"] = CLIResult(stdout: "new", stderr: "", exitCode: 0)
+        backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
+        let store = FakeTokenStore()
+        let api = makeAPI(backend: backend, store: store)
+        backend.onCLI = { if $0 == "lock" { try? await Task.sleep(nanoseconds: 200_000_000) } }
+
+        let locking = Task { await api.lock() }
+        _ = await eventually { !backend.cliCalls.isEmpty }
+        #expect(await api.unlockAndServe(password: "master") == nil)
+        await locking.value
+
+        #expect(backend.cliCalls.compactMap(\.arguments.first) == ["lock", "unlock"])
+        #expect(store.token == "new")
+        #expect(await api.isServing)
+    }
+
+    @Test("serve 기동 준비 중 잠그면 serve 를 띄우지 않음")
+    func lockWhilePreparingPort() async {
+        let backend = FakeBackend()
+        backend.getResponses["/status"] = Fixture.serveStatus("locked")
+        backend.orphanServeRunning = true
+        let api = makeAPI(backend: backend)
+        backend.onOrphanTermination = { await api.lock() }
+
+        #expect(await !api.startServe(sessionToken: "tok"))
+        #expect(backend.launches.isEmpty)
+    }
+}
+
 // MARK: - 항목 검색
 
 @Suite("항목 검색")
@@ -595,6 +739,15 @@ struct ListItemsTests {
 
         let items = try await api.listItems(search: "GIT")
         #expect(items.map(\.id) == ["exact", "prefix", "contains", "uri"])
+    }
+
+    @Test("두 번째 이후 주소로도 검색됨")
+    func searchesAllURIs() async throws {
+        var item = Fixture.login("1", name: "Work")
+        item["login"] = ["uris": [["uri": "https://a.example.com"], ["uri": "https://intranet.test"]]]
+        let (api, _) = await servingAPI(items: [item])
+
+        #expect(try await api.listItems(search: "intranet").map(\.id) == ["1"])
     }
 
     @Test("HTTP 실패 시 httpFailure")

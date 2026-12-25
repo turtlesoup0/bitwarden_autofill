@@ -52,6 +52,7 @@ struct PanelMemory {
     let query: String
     let itemId: String
     let bundleId: String
+    let siteHost: String?
     let date: Date
 
     static let lifetime: TimeInterval = 120
@@ -67,6 +68,8 @@ class SearchPanelController {
     private var panel: SearchPanel?
     private var keyMonitor: Any?
     private var memory: PanelMemory?
+    /// 패널을 닫으면 돌아갈 앱
+    private var caller: NSRunningApplication?
     private let bitwardenAPI: BitwardenAPI
     private let onRequestUnlock: () -> Void
 
@@ -75,15 +78,16 @@ class SearchPanelController {
         self.onRequestUnlock = onRequestUnlock
     }
 
-    func show() {
+    /// caller: 단축키를 누를 때 쓰던 앱
+    func show(caller: NSRunningApplication?) {
         // 이미 열려있으면 포커스만 다시 줌
         if let panel, panel.isVisible {
             panel.makeKeyAndOrderFront(nil)
             return
         }
 
-        // 현재 앱 컨텍스트 캡처 (패널 표시 전)
-        let bundleId = AppContextDetector.frontmostApp()?.bundleIdentifier
+        self.caller = caller
+        let bundleId = caller?.bundleIdentifier
         let recent = memory.flatMap { $0.isValid(for: bundleId) ? $0 : nil }
         let initialSearch = recent?.query
             ?? bundleId.flatMap(AppContextDetector.guessServiceName(from:))
@@ -93,12 +97,18 @@ class SearchPanelController {
             bitwardenAPI: bitwardenAPI,
             initialSearch: initialSearch,
             initialItemId: recent?.itemId,
-            onUsed: { [weak self] query, itemId in
+            initialSiteHost: recent?.siteHost,
+            resolveSiteHost: bundleId.flatMap { id in
+                BrowserSite.script(for: id) == nil ? nil : { await BrowserSite.currentHost(bundleId: id) }
+            },
+            onUsed: { [weak self] query, itemId, siteHost in
                 guard let bundleId else { return }
-                self?.memory = PanelMemory(query: query, itemId: itemId, bundleId: bundleId, date: Date())
+                self?.memory = PanelMemory(
+                    query: query, itemId: itemId, bundleId: bundleId, siteHost: siteHost, date: Date()
+                )
             },
             onDismiss: { [weak self] in
-                self?.hide()
+                self?.dismiss()
             },
             onRequestUnlock: { [weak self] in
                 self?.hide()
@@ -116,7 +126,7 @@ class SearchPanelController {
             // 비밀번호 입력창 등 다른 창의 키 입력은 건드리지 않음
             guard let panel, event.window === panel else { return event }
             if event.keyCode == 53 { // ESC
-                self?.hide()
+                self?.dismiss()
                 return nil
             }
             // 한글 입력 상태에서도 동작하도록 문자 대신 R 키의 키코드도 확인
@@ -130,6 +140,19 @@ class SearchPanelController {
 
         panel.makeKeyAndOrderFront(nil)
         Task { await viewModel.open() }
+    }
+
+    /// 닫고 원래 쓰던 앱으로 돌아가기. 비밀번호 입력창을 거치면 우리 앱이 활성화되어 있어
+    /// 그대로 닫으면 붙여넣기가 원래 앱으로 가지 않음
+    private func dismiss() {
+        hide()
+        guard NSApp.isActive, let caller else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: caller)
+            caller.activate(from: .current, options: [])
+        } else {
+            caller.activate(options: [])
+        }
     }
 
     func hide() {

@@ -8,6 +8,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotkeyManager: HotkeyManager?
     private var bwAPI: BitwardenAPI?
     private var searchPanelController: SearchPanelController?
+    private var autoLockMonitor: AutoLockMonitor?
+    /// 단축키나 메뉴를 쓰기 직전에 사용하던 앱
+    private var callerApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -30,13 +33,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Keychain에서 세션 복원 → bw serve 자동 시작 (stale 토큰은 resumeSession이 폐기)
         Task {
+            let notice = Task {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if !Task.isCancelled, await api.isWaitingForKeychain { setStatusText("키체인 응답 대기 중") }
+            }
             _ = await api.resumeSession()
+            notice.cancel()
             await updateStatus()
         }
 
-        #if DEBUG
-        print("[BWAutofill] 앱 시작됨 - Cmd+\\ 로 활성화")
-        #endif
+        autoLockMonitor = AutoLockMonitor { [weak self] in
+            Log.notice("화면 잠금 또는 잠자기 — Vault 자동 잠금")
+            self?.lockVault()
+        }
+        Log.notice("앱 시작")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -84,6 +94,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let autoLockItem = NSMenuItem(title: "화면 잠금·잠자기 때 자동 잠금", action: #selector(toggleAutoLock), keyEquivalent: "")
+        autoLockItem.target = self
+        autoLockItem.tag = 103
+        menu.addItem(autoLockItem)
+
         let launchItem = NSMenuItem(title: "로그인 시 자동 시작", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
         launchItem.tag = 102
@@ -101,8 +116,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.delegate = self
         statusItem?.menu = menu
-
-        Task { await updateStatus() }
     }
 
     /// 핫키 등록 결과를 UI에 반영
@@ -161,6 +174,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 잠금 해제
 
     @objc private func unlockVaultMenu() {
+        captureCallerApp()
         runVaultFlow { [weak self] in
             await self?.unlockVaultAndShowPanel()
         }
@@ -181,6 +195,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let error = await api.unlockAndServe(password: password)
         await updateStatus()
         if let error {
+            // 화면 잠금 등으로 취소된 것이므로 돌아왔을 때 오류 창을 남기지 않음
+            if error == .interrupted { return }
             showAlert(title: "잠금 해제 실패", message: error.errorDescription ?? "알 수 없는 오류")
             // 오타는 바로 다시 입력할 수 있게 함
             if error == .wrongPassword { await unlockVaultAndShowPanel() }
@@ -202,6 +218,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func lockVault() {
+        searchPanelController?.hide()
+        SecurityManager.clearClipboardIfOurs()
         Task {
             guard let api = bwAPI else { return }
             await api.lock()
@@ -218,7 +236,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleHotkey() {
         guard let api = bwAPI else { return }
+        captureCallerApp()
 
+        Task {
+            // 확인 창이 가려져 있으면 단축키가 고장 난 것처럼 보이므로 이유를 안내
+            if await api.isWaitingForKeychain {
+                showKeychainWaitingAlert()
+            } else {
+                resumeAndShowPanel(api)
+            }
+        }
+    }
+
+    private var isKeychainAlertVisible = false
+
+    private func showKeychainWaitingAlert() {
+        guard !isKeychainAlertVisible else { return }
+        isKeychainAlertVisible = true
+        defer { isKeychainAlertVisible = false }
+        showAlert(
+            title: "키체인 확인 창에 응답해 주세요",
+            message: "저장된 Bitwarden 세션을 읽으려면 macOS 키체인 확인이 필요합니다. 창이 다른 창 뒤에 가려져 있을 수 있습니다."
+        )
+    }
+
+    private func resumeAndShowPanel(_ api: BitwardenAPI) {
         runVaultFlow { [weak self] in
             guard let self else { return }
 
@@ -256,7 +298,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 검색 패널
 
     private func showSearchPanel() {
-        searchPanelController?.show()
+        searchPanelController?.show(caller: callerApp)
+    }
+
+    /// 우리 앱이 앞에 있을 때(비밀번호 입력 직후 등)는 직전에 기억한 앱을 유지
+    private func captureCallerApp() {
+        guard let app = NSWorkspace.shared.frontmostApplication, app != .current else { return }
+        callerApp = app
     }
 
     // MARK: - UI 헬퍼
@@ -307,7 +355,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - 자동 시작
+    // MARK: - 메뉴 상태와 자동 시작
 
     /// 시스템 설정에서 바꿨을 수도 있으므로 메뉴를 열 때마다 실제 상태를 표시
     func menuWillOpen(_ menu: NSMenu) {
@@ -318,6 +366,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: state = .off
         }
         menu.item(withTag: 102)?.state = state
+        menu.item(withTag: 103)?.state = autoLockMonitor?.isEnabled == true ? .on : .off
+    }
+
+    @objc private func toggleAutoLock() {
+        autoLockMonitor?.isEnabled.toggle()
     }
 
     @objc private func toggleLaunchAtLogin() {

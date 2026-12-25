@@ -48,7 +48,7 @@ class HotkeyManager {
         )
 
         guard status == noErr else {
-            print("[HotkeyManager] 이벤트 핸들러 등록 실패: \(status)")
+            Log.error("단축키 이벤트 핸들러 등록 실패: \(status)")
             return false
         }
 
@@ -64,10 +64,9 @@ class HotkeyManager {
         )
 
         if registerStatus == noErr {
-            print("[HotkeyManager] Cmd+\\ 단축키 등록 완료")
             return true
         } else {
-            print("[HotkeyManager] 단축키 등록 실패: \(registerStatus)")
+            Log.error("단축키 등록 실패: \(registerStatus)")
             return false
         }
     }

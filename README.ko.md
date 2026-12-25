@@ -67,7 +67,7 @@ Swift Testing을 사용하므로 Xcode가 없어도 됩니다. Command Line Tool
 2. 항목을 고르고 `⌥Enter` → ID가 복사되고 패널이 닫힘 → 붙여넣기
 3. 다시 `Cmd+\` → 방금 쓴 항목이 선택되어 있음 → `Enter` → 비밀번호 복사 → 붙여넣기
 
-같은 앱에서 2분 안에 다시 열 때만 직전 항목을 선택합니다. 항목을 펼쳐 마우스로 복사할 수도 있으며, 이때는 패널이 닫히지 않습니다.
+같은 앱(브라우저는 같은 사이트)에서 2분 안에 다시 열 때만 직전 항목을 선택합니다. 항목을 펼쳐 마우스로 복사할 수도 있으며, 이때는 패널이 닫히지 않습니다.
 
 ### 검색 패널 단축키
 
@@ -76,6 +76,7 @@ Swift Testing을 사용하므로 Xcode가 없어도 됩니다. Command Line Tool
 | ↑ ↓ | 항목 이동 |
 | Enter | 비밀번호 복사 후 닫기 |
 | ⌥Enter | ID 복사 후 닫기 |
+| ⇧Enter | 2단계 인증 코드 복사 후 닫기 (Bitwarden에 인증 키를 저장한 항목, 프리미엄 필요) |
 | → / ← | 항목 펼치기 / 접기 (→는 커서가 검색어 끝에 있을 때) |
 | Cmd+R | 새로고침 (Bitwarden 동기화) |
 | ESC | 닫기 |
@@ -84,6 +85,12 @@ Swift Testing을 사용하므로 Xcode가 없어도 됩니다. Command Line Tool
 
 Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩니다.
 지원 앱: Slack, Spotify, Figma, Linear, Notion, GitHub, Teams, Discord, Zoom 등.
+
+### 브라우저의 현재 사이트
+
+Safari, Chrome, Aside, Edge, Brave에서 열면 현재 탭의 사이트와 일치하는 항목을 맨 위에 선택합니다. 같은 호스트가 먼저이고, 상위·하위 도메인(`naver.com` ↔ `nid.naver.com`)이 다음입니다.
+
+처음 사용할 때 브라우저마다 macOS가 자동화 권한을 묻습니다. 거부해도 나머지 기능은 그대로 쓸 수 있고, 나중에 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 바꿀 수 있습니다.
 
 ### 검색 결과 랭킹
 
@@ -116,6 +123,18 @@ Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩�
 
 단, 계정에 따라 `bw unlock`이 비밀번호 확인 뒤 서버 동기화를 요구할 수 있습니다. 이 경우 오프라인에서는 비밀번호가 맞아도 잠금 해제가 되지 않습니다.
 
+### 자동 잠금
+
+화면이 잠기거나 Mac이 잠자기에 들어가면 Vault를 잠그고, 다음에 쓸 때 마스터 비밀번호를 다시 묻습니다. 메뉴바 → **화면 잠금·잠자기 때 자동 잠금**에서 끌 수 있습니다 (기본값: 켜짐).
+
+### 문제 진단
+
+오류는 macOS 통합 로그에 남습니다. 비밀번호, 토큰, 항목 내용, 방문 주소는 기록하지 않습니다.
+
+```bash
+log show --last 1d --predicate 'subsystem == "com.bwautofill.app"'
+```
+
 ### 로그인 시 자동 시작
 
 메뉴바 → **로그인 시 자동 시작**으로 켜고 끕니다. 메뉴에 `-` 표시가 있으면 시스템 설정 → 일반 → 로그인 항목에서 허용해야 합니다.
@@ -131,14 +150,14 @@ Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩�
 1. 선택한 소스 저장소에서 `git pull --ff-only`
 2. `./scripts/build.sh`
 3. 실행 중인 앱 종료 대기
-4. **현재 실행 중이던 위치**에 `.app` 번들 덮어쓰기
+4. **현재 실행 중이던 위치**의 `.app` 번들 교체 (실패하면 기존 앱 유지, 이전 버전은 같은 폴더의 `.BW Autofill.previous`에 하나 보관)
 5. 새 앱 실행
 
 첫 사용 시 로컬 `bitwarden_autofill` 저장소 폴더를 한 번 선택하면 UserDefaults에 경로가 기억됩니다. 앱이 로컬 빌드이므로 코드서명/공증 절차가 없고 Gatekeeper 대상이 아닙니다.
 
 ## 권한 설정
 
-별도의 시스템 권한이 필요 없습니다. 전역 단축키는 Carbon `RegisterEventHotKey`를 사용하고 앱은 클립보드 복사만 하므로 **손쉬운 사용** 권한이 필요하지 않습니다.
+필수 권한은 없습니다. 브라우저의 현재 사이트를 인식하려면 **자동화** 권한이 필요하며 선택 사항입니다. 전역 단축키는 Carbon `RegisterEventHotKey`를 사용하고 앱은 클립보드 복사만 하므로 **손쉬운 사용** 권한이 필요하지 않습니다.
 
 이전 버전에서 손쉬운 사용 권한을 허용했다면 **시스템 설정 → 개인 정보 보호 및 보안 → 손쉬운 사용**에서 제거해도 됩니다.
 
@@ -149,6 +168,8 @@ Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩�
 - 세션 토큰은 macOS Keychain에 암호화 저장 (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`)
 - 비밀번호 클립보드 복사 시 `org.nspasteboard.ConcealedType` 적용 (클립보드 히스토리 제외)
 - 클립보드 10초 후 자동 클리어
+- 화면 잠금·잠자기 때 `bw serve` 종료, 저장된 세션 토큰 삭제, 클립보드 클리어
+- 잠금 해제 중에는 이 Mac에서 실행되는 다른 프로그램도 `127.0.0.1:8087`에 접근할 수 있음 (`bw serve`에 인증이 없음)
 - **앱 종료 시에도 클립보드에 우리가 복사한 내용이 남아 있으면 즉시 클리어** (`changeCount` 매칭)
 - 환경변수 최소화 (`PATH` / `HOME` / `BW_SESSION` / 필요 시 `BW_PASSWORD`만 전달)
 
@@ -187,6 +208,7 @@ bitwarden_autofill/
 ├── Package.swift
 ├── Info.plist
 ├── scripts/build.sh          # .app 번들 빌드 스크립트
+├── scripts/replace_app.sh    # 앱 번들을 안전하게 교체
 ├── scripts/test.sh           # 테스트 실행 (Xcode 불필요)
 ├── Tests/BWAutofillTests/    # Swift Testing 단위 테스트
 └── Sources/BWAutofill/
@@ -196,7 +218,10 @@ bitwarden_autofill/
     ├── BitwardenAPI.swift     # bw serve REST API 클라이언트 (actor)
     ├── BitwardenBackend.swift # bw 프로세스 실행 · HTTP 호출 (테스트에서 대체)
     ├── BitwardenModels.swift  # 항목 모델 · 상태 · 오류
-    ├── AppContextDetector.swift # 현재 활성 앱 감지
+    ├── AppContextDetector.swift # 앱별 초기 검색어
+    ├── AutoLockMonitor.swift  # 화면 잠금 · 잠자기 감지
+    ├── BrowserSite.swift      # 브라우저의 현재 사이트 확인 · 주소 비교
+    ├── Log.swift              # 비밀 정보를 뺀 오류 기록
     ├── SearchPanel.swift      # Floating 패널 + 컨트롤러 (NSPanel)
     ├── SearchViewModel.swift  # 검색 · 선택 · 복사 · 동기화 로직
     ├── SearchView.swift       # 검색 화면 (SwiftUI)
