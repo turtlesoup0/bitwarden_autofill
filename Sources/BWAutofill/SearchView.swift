@@ -74,7 +74,6 @@ struct SearchView: View {
                             onTap: { viewModel.toggle(at: idx) },
                             onCopy: { field in Task { await viewModel.copyValue(field, of: item) } }
                         )
-                        .id(idx)
                     }
                     if viewModel.items.count > viewModel.visibleItems.count {
                         Text("외 \(viewModel.items.count - viewModel.visibleItems.count)개 — 검색어를 입력해 좁혀 보세요")
@@ -86,7 +85,8 @@ struct SearchView: View {
                 .padding(8)
             }
             .onChange(of: viewModel.selectedIndex) { newIndex in
-                proxy.scrollTo(newIndex, anchor: .center)
+                guard viewModel.visibleItems.indices.contains(newIndex) else { return }
+                proxy.scrollTo(viewModel.visibleItems[newIndex].id, anchor: .center)
             }
         }
     }
