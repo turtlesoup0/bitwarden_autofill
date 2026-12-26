@@ -287,9 +287,9 @@ actor BitwardenAPI {
     func listItems(search: String?, siteHost: String? = nil) async throws -> [VaultItem] {
         let allItems = try await loadAllItems()
 
-        let query = (search ?? "").lowercased()
+        let words = (search ?? "").lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         let scored = allItems.compactMap { item -> (item: VaultItem, score: Int, site: Int)? in
-            let score = query.isEmpty ? 1 : Self.matchScore(for: item, query: query)
+            let score = words.isEmpty ? 1 : Self.matchScore(for: item, words: words)
             return score > 0 ? (item, score, item.siteScore(for: siteHost)) : nil
         }
         // Swift sorted(by:)는 stable 정렬 — 동점 시 원본 순서 유지
@@ -298,17 +298,46 @@ actor BitwardenAPI {
             .map { $0.item }
     }
 
-    /// 검색어 매칭 점수 (0이면 제외)
-    /// 이름 정확 일치 > 접두사 > 부분 > username/uri 부분
-    private static func matchScore(for item: VaultItem, query: String) -> Int {
+    /// 검색어 매칭 점수 (0이면 제외). 모든 단어가 이름 · 아이디 · 도메인 중 어디든 있어야 함
+    /// 단어별 점수의 합과, 검색어 전체를 이름과 비교한 점수(단어 수만큼 가중) 중 큰 값
+    private static func matchScore(for item: VaultItem, words: [String]) -> Int {
         let name = item.name.lowercased()
+        let username = (item.username ?? "").lowercased()
+        let hosts = item.uris.compactMap(BrowserSite.host(from:))
+
+        var total = 0
+        for word in words {
+            let score = max(
+                nameScore(name, query: word),
+                username.contains(word) ? 100 : 0,
+                hosts.map { domainScore($0, word: word) }.max() ?? 0
+            )
+            guard score > 0 else { return 0 }
+            total += score
+        }
+        return max(total, nameScore(name, query: words.joined(separator: " ")) * words.count)
+    }
+
+    /// 이름 정확 일치 > 접두사 > 부분
+    private static func nameScore(_ name: String, query: String) -> Int {
         if name == query { return 1000 }
         if name.hasPrefix(query) { return 500 }
-        if name.contains(query) { return 300 }
+        return name.contains(query) ? 300 : 0
+    }
 
-        let username = (item.username ?? "").lowercased()
-        if username.contains(query) || item.uris.contains(where: { $0.lowercased().contains(query) }) { return 100 }
-        return 0
+    /// 도메인 마디의 첫 글자부터 맞으면 이름 부분 일치보다 위. 중간이나 공용 도메인(com, co.kr)만 맞으면 아래
+    private static func domainScore(_ host: String, word: String) -> Int {
+        // 붙여 넣은 주소는 도메인만 비교
+        let isAddress = word.contains("/") || word.hasPrefix("www.")
+        let target = isAddress ? BrowserSite.host(from: word) ?? word : word
+        guard host.contains(target) else { return 0 }
+
+        let labels = host.split(separator: ".")
+        let ownLabelCount = max(1, labels.count - BrowserSite.publicSuffixLabelCount(of: host))
+        let startsAtLabel = (0..<ownLabelCount).contains {
+            labels[$0...].joined(separator: ".").hasPrefix(target)
+        }
+        return startsAtLabel ? 400 : 100
     }
 
     private func loadAllItems() async throws -> [VaultItem] {

@@ -18,7 +18,7 @@ private struct Harness {
     let viewModel: SearchViewModel
 
     init(
-        items: [[String: Any]], query: String = "", initialItemId: String? = nil, initialSiteHost: String? = nil,
+        items: [[String: Any]], query: String = "", isAutomatic: Bool = false, initialItemId: String? = nil, initialSiteHost: String? = nil,
         site: (() async -> String?)? = nil, serving: Bool = true
     ) async {
         backend.getResponses["/status"] = Fixture.serveStatus("unlocked")
@@ -30,6 +30,7 @@ private struct Harness {
         viewModel = SearchViewModel(
             bitwardenAPI: api,
             initialSearch: query,
+            isAutomaticSearch: isAutomatic,
             initialItemId: initialItemId,
             initialSiteHost: initialSiteHost,
             resolveSiteHost: site,
@@ -243,6 +244,18 @@ struct SearchSiteTests {
         #expect(h.recorder.used.first?.siteHost == "beta.test")
     }
 
+    @Test("상위 도메인만 같은 항목도 올리되 정확히 일치하는 항목보다 아래")
+    func siblingBelowExact() async {
+        let h = await Harness(items: [
+            Fixture.login("other", name: "Other", uri: "https://other.test"),
+            Fixture.login("sibling", name: "Accounts", uri: "https://accounts.google.com"),
+            Fixture.login("parent", name: "Google", uri: "https://google.com"),
+            Fixture.login("exact", name: "Mail", uri: "https://mail.google.com"),
+        ], site: { "mail.google.com" })
+        await h.viewModel.open()
+        #expect(h.viewModel.visibleItems.map(\.id) == ["exact", "parent", "sibling", "other"])
+    }
+
     @Test("사이트 확인이 끝나기 전에 Enter 를 눌러도 현재 사이트 항목을 복사", .timeLimit(.minutes(1)))
     func copyWaitsForSite() async {
         let h = await Harness(items: items, site: {
@@ -296,6 +309,75 @@ struct SearchSiteTests {
 }
 
 @MainActor
+@Suite("자동 입력한 앱 이름으로 결과가 없을 때")
+struct AutomaticSearchTests {
+    @Test("검색어를 비우고 전체 목록 표시")
+    func fallsBackToAll() async {
+        let vm = await Harness(items: Harness.numbered(3), query: "slack", isAutomatic: true).viewModel
+        await vm.open()
+        #expect(vm.query.isEmpty)
+        #expect(vm.items.count == 3)
+    }
+
+    @Test("결과가 있으면 자동 입력한 검색어를 유지")
+    func keepsMatchingQuery() async {
+        let items = Harness.numbered(2) + [Fixture.login("s", name: "Slack")]
+        let vm = await Harness(items: items, query: "slack", isAutomatic: true).viewModel
+        await vm.open()
+        #expect(vm.query == "slack")
+        #expect(vm.items.map(\.id) == ["s"])
+    }
+
+    @Test("직전에 쓴 검색어는 결과가 없어도 유지")
+    func keepsRememberedQuery() async {
+        let vm = await Harness(items: Harness.numbered(3), query: "slack").viewModel
+        await vm.open()
+        #expect(vm.query == "slack")
+        #expect(vm.items.isEmpty)
+    }
+
+    @Test("직접 입력한 검색어는 자동 입력과 같은 말이어도 유지")
+    func keepsTypedQuery() async {
+        let vm = await Harness(items: Harness.numbered(3), query: "slack", isAutomatic: true).viewModel
+        vm.query = "slac"
+        vm.query = "slack"
+        await vm.search()
+        #expect(vm.query == "slack")
+        #expect(vm.items.isEmpty)
+    }
+
+    @Test("잠긴 상태에서는 검색어를 유지하고 오류 표시")
+    func keepsQueryOnError() async {
+        let vm = await Harness(items: [], query: "slack", isAutomatic: true, serving: false).viewModel
+        await vm.open()
+        #expect(vm.query == "slack")
+        guard case .error(_, needsUnlock: true) = vm.loadState else {
+            Issue.record("잠금 오류가 표시되어야 함")
+            return
+        }
+    }
+
+    @Test("저장된 항목이 하나도 없으면 빈 목록으로 끝남", .timeLimit(.minutes(1)))
+    func emptyVault() async {
+        for query in ["slack", ""] {
+            let vm = await Harness(items: [], query: query, isAutomatic: true).viewModel
+            await vm.open()
+            #expect(vm.query.isEmpty)
+            #expect(vm.items.isEmpty)
+        }
+    }
+
+    @Test("목록이 뜨기 전에 누른 Enter 로 전체 목록의 첫 항목을 복사하지 않음")
+    func earlyEnterCopiesNothing() async {
+        let h = await Harness(items: Harness.numbered(3), query: "slack", isAutomatic: true)
+        await h.viewModel.copySelected(.password)
+        #expect(h.recorder.copies.isEmpty)
+        #expect(h.recorder.dismissCount == 0)
+        #expect(h.viewModel.items.count == 3)
+    }
+}
+
+@MainActor
 @Suite("인증 코드 복사")
 struct SearchTOTPTests {
     private func item() -> [String: Any] {
@@ -338,17 +420,41 @@ struct BrowserSiteTests {
         #expect(BrowserSite.host(from: uri) == expected)
     }
 
-    @Test("같은 호스트 > 상위·하위 도메인 > 무관", arguments: [
-        ("naver.com", "naver.com", 2),
-        ("naver.com", "nid.naver.com", 1),
-        ("nid.naver.com", "naver.com", 1),
+    @Test("같은 호스트 > 상위·하위 도메인 > 상위 도메인만 같음 > 무관", arguments: [
+        ("naver.com", "naver.com", 3),
+        ("naver.com", "nid.naver.com", 2),
+        ("nid.naver.com", "naver.com", 2),
+        ("accounts.google.com", "mail.google.com", 1),
+        ("a.b.google.com", "mail.google.com", 1),
+        ("login.shop.co.kr", "www2.shop.co.kr", 1),
+        ("a.me.github.io", "b.me.github.io", 1),
         ("evil-naver.com", "naver.com", 0),
         ("naver.com.evil.test", "naver.com", 0),
         ("com", "naver.com", 0),
-        ("a.co.kr", "b.co.kr", 0),
     ])
     func scores(item: String, page: String, expected: Int) {
         #expect(BrowserSite.score(itemHost: item, pageHost: page) == expected)
+    }
+
+    @Test("공용 도메인만 같거나 IP 주소면 다른 사이트", arguments: [
+        ("a.co.kr", "b.co.kr"),
+        ("a.co.uk", "b.co.uk"),
+        ("a.github.io", "b.github.io"),
+        ("a.vercel.app", "b.vercel.app"),
+        ("github.io", "a.github.io"),
+        ("co.kr", "a.co.kr"),
+        ("192.168.0.1", "10.0.0.1"),
+        ("192.168.0.1", "10.168.0.1"),
+        ("localhost", "naver.com"),
+    ])
+    func publicSuffixes(item: String, page: String) {
+        #expect(BrowserSite.score(itemHost: item, pageHost: page) == 0)
+        #expect(BrowserSite.score(itemHost: page, pageHost: item) == 0)
+    }
+
+    @Test("공용 도메인 자체도 정확히 같으면 같은 호스트")
+    func exactPublicSuffix() {
+        #expect(BrowserSite.score(itemHost: "github.io", pageHost: "github.io") == 3)
     }
 
     @Test("지원하지 않는 앱은 확인하지 않음")

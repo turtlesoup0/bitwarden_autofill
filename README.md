@@ -83,25 +83,28 @@ The last entry is preselected only when you reopen the panel from the same app (
 
 ### App-context auto-detect
 
-Pressing `Cmd+\` while Slack is focused auto-fills the search with "slack".
+Pressing `Cmd+\` while Slack is focused auto-fills the search with "slack". If nothing matches, the search is cleared and all entries are shown.
 Supported apps include Slack, Spotify, Figma, Linear, Notion, GitHub, Teams, Discord, Zoom, and more.
 
 ### Current site in the browser
 
-In Safari, Chrome, Aside, Edge and Brave, entries matching the site in the current tab are listed first and preselected. An exact host match comes first, then parent and child domains (`naver.com` ↔ `nid.naver.com`).
+In Safari, Chrome, Aside, Edge and Brave, entries matching the site in the current tab are listed first and preselected. An exact host match comes first, then parent and child domains (`naver.com` ↔ `nid.naver.com`), then entries that only share a parent domain (`accounts.google.com` ↔ `mail.google.com`). Sharing only a public suffix such as `co.kr` or `github.io` does not count. Public suffixes come from a short list in `BrowserSite.swift`.
 
 macOS asks for Automation permission once per browser. Everything else keeps working if you decline, and you can change it later under System Settings → Privacy & Security → Automation.
 
 ### Result ranking
 
-Results are sorted by match quality score:
+The query is split on whitespace, and an entry matches when every word appears in its name, username or domain. Only the domain of an address is searched, not its path or port. Results are sorted by match quality score:
 
 | Match type | Score |
 |---|---|
 | Exact name match | 1000 |
 | Name prefix match | 500 |
+| Domain match (`git` → `git.example.com`) | 400 |
 | Name substring match | 300 |
-| Username or URL only | 100 |
+| Username, or only the middle or public suffix of a domain | 100 |
+
+With several words, the word scores are added up. If the whole query compared with the name, multiplied by the number of words, scores higher, that score is used.
 
 Ties preserve the original order (Swift stable sort).
 

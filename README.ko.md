@@ -83,25 +83,28 @@ Swift Testing을 사용하므로 Xcode가 없어도 됩니다. Command Line Tool
 
 ### 앱 컨텍스트 자동 감지
 
-Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩니다.
+Slack에서 `Cmd+\`를 누르면 자동으로 "slack" 검색어로 필터링됩니다. 일치하는 항목이 없으면 검색어를 비우고 전체 목록을 표시합니다.
 지원 앱: Slack, Spotify, Figma, Linear, Notion, GitHub, Teams, Discord, Zoom 등.
 
 ### 브라우저의 현재 사이트
 
-Safari, Chrome, Aside, Edge, Brave에서 열면 현재 탭의 사이트와 일치하는 항목을 맨 위에 선택합니다. 같은 호스트가 먼저이고, 상위·하위 도메인(`naver.com` ↔ `nid.naver.com`)이 다음입니다.
+Safari, Chrome, Aside, Edge, Brave에서 열면 현재 탭의 사이트와 일치하는 항목을 맨 위에 선택합니다. 같은 호스트가 먼저이고, 상위·하위 도메인(`naver.com` ↔ `nid.naver.com`), 상위 도메인만 같은 항목(`accounts.google.com` ↔ `mail.google.com`) 순입니다. `co.kr`, `github.io`처럼 여럿이 나눠 쓰는 공용 도메인만 같으면 다른 사이트로 봅니다. 공용 도메인은 `BrowserSite.swift`의 짧은 목록으로 판별합니다.
 
 처음 사용할 때 브라우저마다 macOS가 자동화 권한을 묻습니다. 거부해도 나머지 기능은 그대로 쓸 수 있고, 나중에 시스템 설정 → 개인정보 보호 및 보안 → 자동화에서 바꿀 수 있습니다.
 
 ### 검색 결과 랭킹
 
-매칭 품질 점수에 따라 정렬됩니다:
+검색어를 공백으로 나눠 모든 단어가 이름·username·도메인 중 어디든 있으면 일치합니다. 주소는 도메인만 검색하며 경로와 포트는 검색하지 않습니다. 매칭 품질 점수에 따라 정렬됩니다:
 
 | 매칭 유형 | 점수 |
 |---|---|
 | 이름 정확 일치 | 1000 |
 | 이름 접두사 일치 | 500 |
+| 도메인 일치 (`git` → `git.example.com`) | 400 |
 | 이름 부분 일치 | 300 |
-| username 또는 URL만 포함 | 100 |
+| username에 포함, 또는 도메인 중간·공용 도메인 부분만 일치 | 100 |
+
+단어가 여럿이면 단어별 점수를 더합니다. 검색어 전체를 이름과 비교한 점수에 단어 수를 곱한 값이 더 크면 그 값을 씁니다.
 
 동점 시 원본 순서 유지 (Swift stable sort).
 

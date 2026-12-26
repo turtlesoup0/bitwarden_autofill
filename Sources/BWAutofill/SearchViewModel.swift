@@ -49,7 +49,11 @@ struct Notice: Equatable {
 @MainActor
 class SearchViewModel: ObservableObject {
     @Published var query: String {
-        didSet { if query != oldValue { debounceSearch() } }
+        didSet {
+            guard query != oldValue else { return }
+            automaticQuery = nil
+            debounceSearch()
+        }
     }
     @Published private(set) var loadState: LoadState = .idle
     @Published private(set) var syncState: SyncState = .idle
@@ -86,6 +90,8 @@ class SearchViewModel: ObservableObject {
 
     private let bitwardenAPI: BitwardenAPI
     private let initialSearch: String
+    /// 앱 이름으로 자동 입력한 검색어. 검색어가 한 번이라도 바뀌면 nil
+    private var automaticQuery: String?
     private let initialItemId: String?
     private let initialSiteHost: String?
     private let resolveSiteHost: (() async -> String?)?
@@ -103,9 +109,11 @@ class SearchViewModel: ObservableObject {
     /// 사용자가 선택을 직접 옮겼는지 (옮겼으면 사이트 확인 결과로 선택을 바꾸지 않음)
     private var hasNavigated = false
 
+    /// isAutomaticSearch: initialSearch 가 사용자가 쓴 검색어가 아니라 앱 이름으로 추정한 값인지
     init(
         bitwardenAPI: BitwardenAPI,
         initialSearch: String,
+        isAutomaticSearch: Bool = false,
         initialItemId: String? = nil,
         initialSiteHost: String? = nil,
         resolveSiteHost: (() async -> String?)? = nil,
@@ -118,6 +126,7 @@ class SearchViewModel: ObservableObject {
     ) {
         self.query = initialSearch
         self.initialSearch = initialSearch
+        self.automaticQuery = isAutomaticSearch && !initialSearch.isEmpty ? initialSearch : nil
         self.initialSiteHost = initialSiteHost
         self.resolveSiteHost = resolveSiteHost
         self.bitwardenAPI = bitwardenAPI
@@ -203,6 +212,14 @@ class SearchViewModel: ObservableObject {
         let newState = await fetch(currentQuery)
         guard generation == loadGeneration else { return }
 
+        // 자동 입력한 앱 이름으로 찾은 항목이 없으면 전체 목록 표시
+        if case .loaded(let items) = newState, items.isEmpty, currentQuery == automaticQuery {
+            query = ""
+            searchTask?.cancel()
+            await load(keepingSelection: false)
+            return
+        }
+
         let keptItemId = keepingSelection && loadedQuery == currentQuery ? selectedItem?.id : nil
         loadedQuery = currentQuery
         loadState = newState
@@ -264,8 +281,10 @@ class SearchViewModel: ObservableObject {
         // 입력 직후라 목록이 아직 이전 검색어의 결과라면, 엉뚱한 항목을 복사하지 않도록 새로 조회
         if loadedQuery != query {
             searchTask?.cancel()
+            let requestedQuery = query
             await search()
-            guard loadedQuery == query else { return }
+            // 결과가 없어 전체 목록으로 바뀌었다면, 보지 못한 첫 항목을 복사하지 않음
+            guard loadedQuery == query, query == requestedQuery else { return }
         }
         if case .error(_, needsUnlock: true) = loadState {
             requestUnlock()

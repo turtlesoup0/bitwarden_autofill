@@ -770,9 +770,10 @@ struct ListItemsTests {
         #expect(items.map(\.id) == ["1"])
     }
 
-    @Test("정확 일치 > 접두사 > 부분 일치 > username/uri 순 정렬, 불일치 제외")
+    @Test("이름 정확 일치 > 접두사 > 도메인 > 이름 부분 일치 > 아이디 순 정렬, 불일치 제외")
     func scoring() async throws {
         let (api, _) = await servingAPI(items: [
+            Fixture.login("username", name: "Other", username: "my-git"),
             Fixture.login("uri", name: "Work", uri: "https://git.example.com"),
             Fixture.login("contains", name: "My Git Server"),
             Fixture.login("prefix", name: "GitHub"),
@@ -781,7 +782,76 @@ struct ListItemsTests {
         ])
 
         let items = try await api.listItems(search: "GIT")
-        #expect(items.map(\.id) == ["exact", "prefix", "contains", "uri"])
+        #expect(items.map(\.id) == ["exact", "prefix", "uri", "contains", "username"])
+    }
+
+    @Test("모든 단어가 이름·아이디·주소 중 어디든 있으면 일치, 순서와 공백은 무관", arguments: [
+        "google kim", "kim google", "  google   kim ", "GOOGLE\tKim", "work kim google",
+    ])
+    func multipleWords(query: String) async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("both", name: "Work", username: "kim@example.com", uri: "https://accounts.google.com"),
+            Fixture.login("google", name: "Work Google", username: "lee"),
+            Fixture.login("kim", name: "Work", username: "kim"),
+        ])
+        #expect(try await api.listItems(search: query).map(\.id) == ["both"])
+    }
+
+    @Test("공백만 입력하면 전체 목록")
+    func blankQuery() async throws {
+        let (api, _) = await servingAPI(items: [Fixture.login("1", name: "A"), Fixture.login("2", name: "B")])
+        #expect(try await api.listItems(search: "  ").count == 2)
+    }
+
+    @Test("여러 단어: 이름 전체 일치 > 이름 접두사 > 단어별 일치")
+    func multipleWordsRanking() async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("words", name: "Work", username: "kim", uri: "https://google.com"),
+            Fixture.login("prefix", name: "Google Kim Backup"),
+            Fixture.login("exact", name: "Google Kim"),
+        ])
+        #expect(try await api.listItems(search: "google kim").map(\.id) == ["exact", "prefix", "words"])
+    }
+
+    @Test("주소의 경로·쿼리·프로토콜은 검색하지 않음", arguments: ["login", "https", "redirect", "token"])
+    func ignoresPath(query: String) async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("1", name: "Work", uri: "https://example.com/login?redirect=token"),
+        ])
+        #expect(try await api.listItems(search: query).isEmpty)
+    }
+
+    @Test("도메인 중간이나 공용 도메인 부분만 맞으면 이름보다 아래", arguments: [
+        ("git", "https://digital.com"),
+        ("co", "https://shop.co.kr"),
+        ("com", "https://shop.com"),
+    ])
+    func weakDomainMatch(query: String, uri: String) async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("domain", name: "Work", uri: uri),
+            Fixture.login("name", name: "My \(query)"),
+        ])
+        #expect(try await api.listItems(search: query).map(\.id) == ["name", "domain"])
+    }
+
+    @Test("전체 주소를 붙여 넣으면 도메인으로 검색", arguments: [
+        "https://www.github.com/login?a=1", "github.com/login", "www.github.com",
+    ])
+    func pastedURL(query: String) async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("1", name: "Work", uri: "https://github.com/session"),
+            Fixture.login("2", name: "Other", uri: "https://example.com/login"),
+        ])
+        #expect(try await api.listItems(search: query).map(\.id) == ["1"])
+    }
+
+    @Test("이메일 전체로 검색하면 메일 도메인의 항목은 나오지 않음")
+    func emailQuery() async throws {
+        let (api, _) = await servingAPI(items: [
+            Fixture.login("mail", name: "Mail", username: "lee", uri: "https://example.com"),
+            Fixture.login("user", name: "Work", username: "kim@example.com"),
+        ])
+        #expect(try await api.listItems(search: "kim@example.com").map(\.id) == ["user"])
     }
 
     @Test("두 번째 이후 주소로도 검색됨")

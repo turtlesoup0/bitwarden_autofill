@@ -45,14 +45,58 @@ enum BrowserSite {
         return host.isEmpty ? nil : host
     }
 
-    /// 0: 다른 사이트, 1: 상위/하위 도메인, 2: 같은 호스트
+    /// 0: 다른 사이트, 1: 상위 도메인만 같음, 2: 상위/하위 도메인, 3: 같은 호스트
     static func score(itemHost: String, pageHost: String) -> Int {
-        if itemHost == pageHost { return 2 }
-        // "com" 처럼 점이 없는 호스트는 하위 도메인 비교에서 제외
-        if itemHost.contains("."), pageHost.hasSuffix("." + itemHost) { return 1 }
-        if pageHost.contains("."), itemHost.hasSuffix("." + pageHost) { return 1 }
-        return 0
+        if itemHost == pageHost { return 3 }
+        // 공용 도메인(github.io, co.kr)이나 "com" 은 registrableDomain 이 없어 비교에서 제외됨
+        guard let itemDomain = registrableDomain(of: itemHost),
+              itemDomain == registrableDomain(of: pageHost) else { return 0 }
+        return pageHost.hasSuffix("." + itemHost) || itemHost.hasSuffix("." + pageHost) ? 2 : 1
     }
+
+    /// 한 주체가 등록해 쓰는 도메인 (mail.google.com → google.com, a.shop.co.kr → shop.co.kr)
+    /// IP 주소, 점 없는 호스트, 공용 도메인 자체는 nil
+    static func registrableDomain(of host: String) -> String? {
+        let labels = host.split(separator: ".")
+        guard !host.contains(":"), !labels.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return nil }
+        let suffixCount = publicSuffixLabelCount(of: host)
+        guard labels.count > suffixCount else { return nil }
+        return labels.suffix(suffixCount + 1).joined(separator: ".")
+    }
+
+    /// 끝에서부터 공용 도메인에 해당하는 부분의 개수 (google.com → 1, a.co.kr → 2)
+    static func publicSuffixLabelCount(of host: String) -> Int {
+        if let hosting = hostingSuffixes.first(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return hosting.split(separator: ".").count
+        }
+        let labels = host.split(separator: ".").map(String.init)
+        guard labels.count >= 2, let country = labels.last, country.count == 2 else { return 1 }
+        let second = labels[labels.count - 2]
+        let isShared = countrySecondLevels.contains(second) || (country == "kr" && koreanSecondLevels.contains(second))
+        return isShared ? 2 : 1
+    }
+
+    // 전체 Public Suffix List 대신 자주 쓰는 것만 둠. 빠진 공용 도메인은 여기에 추가
+
+    /// 국가 도메인 앞에 붙는 공용 구분 (co.kr, com.au, ac.uk ...)
+    private static let countrySecondLevels: Set<String> = [
+        "co", "com", "or", "org", "ne", "net", "go", "gov", "gob", "gouv", "ac", "edu", "mil", "ltd", "plc", "nom",
+    ]
+
+    /// kr 전용 구분 (개인 · 연구 · 학교 · 지역)
+    private static let koreanSecondLevels: Set<String> = [
+        "pe", "re", "hs", "ms", "es", "sc", "kg",
+        "seoul", "busan", "daegu", "incheon", "gwangju", "daejeon", "ulsan", "gyeonggi", "gangwon",
+        "chungbuk", "chungnam", "jeonbuk", "jeonnam", "gyeongbuk", "gyeongnam", "jeju",
+    ]
+
+    /// 서로 다른 사용자가 하위 도메인을 나눠 쓰는 호스팅 · 블로그 서비스
+    private static let hostingSuffixes = [
+        "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev",
+        "web.app", "firebaseapp.com", "run.app", "appspot.com", "herokuapp.com", "fly.dev", "onrender.com",
+        "azurewebsites.net", "cloudfront.net", "amazonaws.com", "ngrok.io", "ngrok-free.app", "ts.net",
+        "blogspot.com", "wordpress.com", "tistory.com", "myshopify.com", "cafe24.com", "synology.me", "duckdns.org",
+    ]
 }
 
 extension VaultItem {

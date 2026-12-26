@@ -96,6 +96,7 @@ class SearchPanelController {
         let viewModel = SearchViewModel(
             bitwardenAPI: bitwardenAPI,
             initialSearch: initialSearch,
+            isAutomaticSearch: recent == nil,
             initialItemId: recent?.itemId,
             initialSiteHost: recent?.siteHost,
             resolveSiteHost: bundleId.flatMap { id in
